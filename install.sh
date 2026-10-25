@@ -60,6 +60,10 @@ done
 
 [ "$(uname -s)" = Linux ] || die "terhm only supports Linux"
 for c in curl jq tar; do command -v "$c" >/dev/null || die "missing dependency: $c (install it with your package manager)"; done
+case "$(readlink -f "$(command -v jq)")" in
+  */snap*) echo "warning: jq is installed as a snap, which can fail on its first run (WSL)." >&2
+           echo "         Better: sudo snap remove jq && sudo apt install jq" >&2 ;;
+esac
 
 mkdir -p "$BIN_DIR" "$DATA_DIR/shell" "$DATA_DIR/prompts" "$CONF_DIR"
 

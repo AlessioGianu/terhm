@@ -39,6 +39,24 @@ SELF_DIR="$(dirname "$SELF")"
 TERHM_HOME="${TERHM_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/terhm}"
 BASE_URL="http://${TERHM_HOST}:${TERHM_PORT}"
 
+# jq from snap (Ubuntu, WSL) sometimes fails on its first run after a pause with
+# "cannot preserve mount namespace". When jq is a snap, retry it a couple of times.
+jq_is_snap() { [[ $(readlink -f "$(type -P jq)" 2>/dev/null) == */snap* ]]; }
+if jq_is_snap; then
+  jq() {
+    local in="" out rc i
+    case " $* " in *" -n"*) ;; *) in=$(cat) ;; esac  # stdin is read once, reused on retry
+    for i in 1 2 3; do
+      if [ "$i" -lt 3 ]; then out=$(printf '%s' "$in" | command jq "$@" 2>/dev/null)
+      else out=$(printf '%s' "$in" | command jq "$@"); fi
+      rc=$?
+      [ "$rc" = 0 ] && break
+    done
+    [ -n "$out" ] && printf '%s\n' "$out"
+    return "$rc"
+  }
+fi
+
 err() { printf 'terhm: %s\n' "$*" >&2; }
 
 find_prompt() {
@@ -670,6 +688,7 @@ cmd_doctor() {
   for c in curl jq grep; do
     if command -v "$c" >/dev/null 2>&1; then printf '[ok]   %s\n' "$c"; else printf '[FAIL] missing: %s\n' "$c"; ok=1; fi
   done
+  jq_is_snap && printf '[warn] jq is a snap and may fail on first run; better: sudo snap remove jq && sudo apt install jq\n'
   if find_prompt >/dev/null; then
     printf '[ok]   prompt: %s\n' "$(find_prompt)"
   else
