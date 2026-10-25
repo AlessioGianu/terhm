@@ -59,7 +59,24 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(uname -s)" = Linux ] || die "terhm only supports Linux"
-for c in curl jq tar; do command -v "$c" >/dev/null || die "missing dependency: $c (install it with your package manager)"; done
+install_deps() {  # install missing packages with the system package manager
+  local sudo=""; [ "$(id -u)" = 0 ] || sudo="sudo"
+  if   command -v apt-get >/dev/null; then $sudo apt-get update -qq && $sudo apt-get install -y "$@"
+  elif command -v dnf     >/dev/null; then $sudo dnf install -y "$@"
+  elif command -v pacman  >/dev/null; then $sudo pacman -S --needed --noconfirm "$@"
+  elif command -v zypper  >/dev/null; then $sudo zypper install -y "$@"
+  elif command -v apk     >/dev/null; then $sudo apk add "$@"
+  else return 1; fi
+}
+missing=()
+for c in curl jq tar; do command -v "$c" >/dev/null || missing+=("$c"); done
+if [ ${#missing[@]} -gt 0 ]; then
+  info "Installing missing dependencies: ${missing[*]}"
+  install_deps "${missing[@]}" \
+    || die "missing dependencies: ${missing[*]} (install them with your package manager)"
+  hash -r
+  for c in "${missing[@]}"; do command -v "$c" >/dev/null || die "missing dependency: $c"; done
+fi
 case "$(readlink -f "$(command -v jq)")" in
   */snap*) echo "warning: jq is installed as a snap, which can fail on its first run (WSL)." >&2
            echo "         Better: sudo snap remove jq && sudo apt install jq" >&2 ;;
