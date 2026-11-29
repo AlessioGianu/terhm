@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # terhm - turns natural language into shell commands with Gemini, or a local offline model.
-# Usage: terhm ask "text" | terhm fix "command" | terhm explain "command" | terhm danger "command" | terhm context | terhm doctor | terhm status | terhm ssh host
+# Usage: terhm ask "text" | terhm keys | terhm fix "command" | terhm explain "command" | terhm danger "command" | terhm context | terhm doctor | terhm status | terhm ssh host
 set -uo pipefail
 
 TERHM_VERSION="0.6.0"
@@ -1145,6 +1145,56 @@ cmd_ssh() {
   return $rc
 }
 
+# Shell of the user: --shell / TERHM_SHELL, else the parent process (the shell that
+# runs "terhm keys"), else $SHELL.
+user_shell() {
+  local sh="${TERHM_SHELL:-}"
+  [ -n "$sh" ] || sh=$(ps -o comm= -p "$PPID" 2>/dev/null)
+  sh="${sh##*/}"; sh="${sh#-}"
+  case "$sh" in bash|zsh|fish) ;; *) sh="${SHELL##*/}" ;; esac
+  case "$sh" in bash|zsh|fish) printf '%s' "$sh" ;; *) printf 'bash' ;; esac
+}
+
+# Keyboard shortcuts of the shell plugins (defaults; see TERHM_*KEY in the config).
+keys_text() { # $1 = shell
+  local sh="$1" ex="Alt+E"
+  [ "$sh" = fish ] && ex="Alt+G"
+  cat <<KEYS
+Keys ($sh)
+  Ctrl+G        on a request: it becomes the proposed command (never run: you press Enter)
+  Ctrl+G        again on the proposed command: an alternative
+KEYS
+  if [ "$sh" = bash ]; then
+    cat <<KEYS
+  Ctrl+G        on an empty line: "terhm ›" prompt for a new request
+  Ctrl+G        on an empty line after an error, then empty Enter: fix the failed command
+  Esc / Ctrl+C  at the "terhm ›" prompt: cancel
+KEYS
+  else
+    printf '  Ctrl+G        on an empty line after an error: fix the failed command\n'
+  fi
+  cat <<KEYS
+  $ex         explain the command on the line (what it does, risks); the line stays
+  Ctrl+Alt+G    on a task: step-by-step plan, one step at a time on the line
+  Ctrl+Alt+G    on the current step: skip it; on an empty line: show the plan and continue
+  plan: TASK    then Ctrl+G: same as Ctrl+Alt+G
+A proposed command that fails gets a fix on the next line by itself (TERHM_AUTOFIX=0 turns it off).
+Change keys before the plugin is sourced: TERHM_KEY, TERHM_EXPLAIN_KEY, TERHM_PLAN_KEY.
+KEYS
+}
+
+#   terhm keys [bash|zsh|fish]   keyboard shortcuts for your shell (or the one named)
+cmd_keys() {
+  local sh="${1:-}"
+  case "$sh" in --shell) sh="${2:-}" ;; esac
+  case "$sh" in
+    "") sh=$(user_shell) ;;
+    bash|zsh|fish) ;;
+    *) err "unknown shell: $sh (bash, zsh or fish)"; return 2 ;;
+  esac
+  keys_text "$sh"
+}
+
 usage() {
   cat <<USAGE
 terhm $TERHM_VERSION
@@ -1164,6 +1214,10 @@ terhm $TERHM_VERSION
   terhm doctor              check the installation
   terhm ssh [ssh options] host
                             ssh with Ctrl+G on the remote host, using the models of this machine
+  terhm keys [bash|zsh|fish]
+                            keyboard shortcuts (for your shell by default)
+
+$(keys_text "$(user_shell)")
 Config: $CONFIG_FILE
 USAGE
 }
@@ -1173,6 +1227,7 @@ case "${1:-help}" in
   fix) shift; cmd_fix "$@" ;;
   explain) shift; cmd_explain "$@" ;;
   plan) shift; cmd_plan "$@" ;;
+  keys|shortcuts) shift; cmd_keys "$@" ;;
   danger) shift; if [ "${1:-}" = "--" ]; then shift; fi; cmd_danger "${1:-}" ;;
   context) cmd_context ;;
   status) cmd_status ;;

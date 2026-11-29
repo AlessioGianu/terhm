@@ -221,6 +221,13 @@ printf 'E: Unable to locate package foo\n' | "$TERHM" plan --steps "set up foo" 
 log '.messages[1].content' | grep -qF 'Unable to locate package foo'; check "plan: piped output sent" "0" "$?"
 check "plan online: low effort" "low" "$($G plan --steps "x" >/dev/null; log .reasoning_effort)"
 
+# keyboard shortcuts
+check "keys: bash" "0|0|0" "$("$TERHM" keys bash | { o=$(cat); grep -qF 'Alt+E ' <<< "$o"; echo -n "$?|"; grep -qF 'terhm ›' <<< "$o"; echo -n "$?|"; grep -qF 'Ctrl+Alt+G' <<< "$o"; echo $?; })"
+check "keys: fish explains with Alt+G, no terhm › prompt" "0|1" "$("$TERHM" keys fish | { o=$(cat); grep -qF 'Alt+G ' <<< "$o"; echo -n "$?|"; grep -qF 'terhm ›' <<< "$o"; echo $?; })"
+check "keys: shell from TERHM_SHELL" "Keys (zsh)" "$(TERHM_SHELL=zsh "$TERHM" keys | head -n1)"
+"$TERHM" keys tcsh >/dev/null 2>&1; check "keys: unknown shell -> exit 2" "2" "$?"
+"$TERHM" help | grep -qF 'Ctrl+Alt+G'; check "help lists the keys" "0" "$?"
+
 # server down
 TERHM_PORT=1 "$TERHM" ask "hello" >/dev/null 2>&1; check "server down -> exit 1" "1" "$?"
 "$TERHM" status; check "status ok" "0" "$?"

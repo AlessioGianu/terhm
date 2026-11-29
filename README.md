@@ -98,7 +98,9 @@ If the command looks dangerous, a warning is shown. That covers `rm -rf`, `sudo`
 
 **Piped output**: when something is piped into `terhm ask` or `terhm explain`, only the last `TERHM_INPUT_LINES` lines (default 80, at most `TERHM_INPUT_CHARS`=6000 characters) are sent. Colors are removed, and anything that looks like a secret is replaced with `[redacted]`: `password=`, `token:`, `api_key`, `Authorization:` headers, Google/AWS/GitHub/GitLab/Slack/OpenAI-style keys, passwords in URLs, private key blocks. Redaction is best effort, so don't pipe files full of secrets.
 
-Commands: `terhm ask "..."`, `terhm plan "task"`, `terhm explain "command"` (or piped output), `terhm fix --status N -- "command"`, `terhm context` (shows what is sent to the model from the current directory), `terhm doctor` (checks the key, Gemini and the offline model), `terhm status`, `terhm mode` (which model will answer), `terhm ssh host` (see below).
+Forgot a shortcut? `terhm keys` prints them for your shell (`terhm keys fish` for another one), and `terhm help` shows them after the commands.
+
+Commands: `terhm ask "..."`, `terhm plan "task"`, `terhm keys`, `terhm explain "command"` (or piped output), `terhm fix --status N -- "command"`, `terhm context` (shows what is sent to the model from the current directory), `terhm doctor` (checks the key, Gemini and the offline model), `terhm status`, `terhm mode` (which model will answer), `terhm ssh host` (see below).
 
 ## Over SSH
 
