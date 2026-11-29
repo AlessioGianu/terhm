@@ -18,7 +18,7 @@
 
 - Writing a terminal emulator from scratch.
 - Running commands automatically: **the user always presses Enter**.
-- General chat or an autonomous agent. The project proposes commands, and explains commands and errors in a few lines; it never runs them.
+- General chat or an autonomous agent. The project proposes commands and step-by-step plans, and explains commands and errors in a few lines; it never runs them.
 - Sending data to cloud services or collecting telemetry.
 
 ## 3. Architecture
@@ -57,6 +57,7 @@
 | F13 | Output piped into `terhm ask` / `terhm explain` (errors, logs) is sent with the request: last lines only, colors removed, secrets redacted. |
 | F14 | `terhm explain` and `Alt+E` (`Alt+G` in fish) explain a command and its risks, or diagnose piped output and suggest the next command. |
 | F15 | Risky system configuration (overwriting `/etc` or rc files, `usermod -G` without `-a`, firewall flush, stopping ssh/network, deleting users) gets the dangerous-command warning. |
+| F16 | `Ctrl+Alt+G` (or `plan:` + `Ctrl+G`) and `terhm plan` make a multi-step plan (2–10 steps, one command each, checked). In the shell the steps go on the command line one at a time: each runs only with Enter, the next appears when it succeeds, a failed step gets a fix; skip, pause and resume are supported. |
 
 ## 5. Non-functional requirements
 

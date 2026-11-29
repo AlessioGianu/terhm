@@ -10,6 +10,17 @@ LOG = os.environ.get("MOCK_LOG", "/tmp/terhm_mock.log")
 def answer(body):
     users = [m["content"] for m in body["messages"] if m["role"] == "user"]
     req, last = users[0].lower(), users[-1].lower()
+    if "plan multi-step tasks" in body["messages"][0]["content"]:
+        if "noplan" in req: return "I cannot plan that."
+        if "does not work here" in last:
+            return "1. Make the directory\n$ mkdir -p plandir\n2. Check it\n$ ls -d plandir"
+        if "badplan" in req:
+            return "1. Use a missing tool\n$ nosuchprogram123 -x\n2. Check\n$ ls"
+        if "failplan" in req:
+            return "1. **Start**\n$ echo plan-start\n2. A step that fails\n$ ls /nonexistent-terhm\n3. Finish\n$ echo plan-done"
+        if "installplan" in req:
+            return "1. Install it\n$ sudo apt-get install -y nosuchprogram123\n2. Use it\n$ nosuchprogram123 -x"
+        return "<think>hm</think>\n```\n1. Make the directory\n$ mkdir -p plandir\n\nStep 2: Check it\n$ `ls -d plandir`\n3. Remove it\n$ rm -rf plandir\n```"
     if "understand commands and diagnose" in body["messages"][0]["content"]:
         if "diagnose this output" in req:
             return "<think>x</think>\n\nnginx cannot bind port 80: it is already in use.\n\n$ sudo ss -ltnp 'sport = :80'\n\n"

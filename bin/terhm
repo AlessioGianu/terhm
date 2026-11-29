@@ -3,7 +3,7 @@
 # Usage: terhm ask "text" | terhm fix "command" | terhm explain "command" | terhm danger "command" | terhm context | terhm doctor | terhm status | terhm ssh host
 set -uo pipefail
 
-TERHM_VERSION="0.5.0"
+TERHM_VERSION="0.6.0"
 CONFIG_FILE="${TERHM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terhm/config}"
 # shellcheck disable=SC1090
 [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
@@ -34,6 +34,8 @@ CONFIG_FILE="${TERHM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terhm/config}"
 : "${TERHM_INPUT_LINES:=80}"     # piped output (logs, errors): how many last lines to send
 : "${TERHM_INPUT_CHARS:=6000}"   # ...and at most this many characters
 : "${TERHM_EXPLAIN_TOKENS:=400}" # offline model: max tokens of an explanation
+: "${TERHM_PLAN_TOKENS:=700}"    # offline model: max tokens of a plan
+: "${TERHM_PLAN_MAX:=10}"        # max steps in a plan
 
 DEFAULT_DANGEROUS='(^|[;&|[:space:]])(sudo|su|doas|dd|mkfs[.a-z0-9]*|shred|wipefs|fdisk|parted)([[:space:]]|$)|rm[[:space:]]+(-[a-zA-Z]*[rf][a-zA-Z]*|--recursive|--force)|(chmod|chown)[[:space:]]+-[a-zA-Z]*R|>[[:space:]]*/dev/(sd|nvme|vd)|(curl|wget)[^|]*\|[[:space:]]*(sudo[[:space:]]+)?(ba|z)?sh|:\(\)[[:space:]]*\{'
 # system configuration that is easy to break and hard to undo: overwriting a file in /etc
@@ -556,10 +558,13 @@ call_gemini() {
 }
 
 # Offline model (llama-server). $1 = messages with the system prompt, $2 = temperature.
-# TERHM_KIND=explain: several lines of text instead of one command.
+# TERHM_KIND=explain or plan: several lines of text instead of one command.
 call_offline() {
   local msgs="$1" temp="$2" payload resp n="$TERHM_N_PREDICT" stop='["\n"]'
-  if [ "${TERHM_KIND:-command}" = explain ]; then n="$TERHM_EXPLAIN_TOKENS"; stop='[]'; fi
+  case "${TERHM_KIND:-command}" in
+    explain) n="$TERHM_EXPLAIN_TOKENS"; stop='[]' ;;
+    plan) n="$TERHM_PLAN_TOKENS"; stop='[]' ;;
+  esac
   payload=$(jq -nc --argjson m "$msgs" --argjson n "$n" --argjson t "$temp" \
     --argjson rp "$TERHM_REPEAT_PENALTY" --argjson tk "$TERHM_TOP_K" --argjson tp "$TERHM_TOP_P" \
     --argjson stop "$stop" \
@@ -629,7 +634,10 @@ generate() {
   if [[ $resp == *$'\n'* ]]; then resp="${resp#*$'\n'}"; else resp=""; fi
   # fell back to the offline model: say why once the answer is there
   case "$mode" in "offline: "?*) err "offline model used (${mode#offline: })" ;; esac
-  if [ "${TERHM_KIND:-command}" = explain ]; then clean_text "$resp"; else clean_output "$resp"; fi
+  case "${TERHM_KIND:-command}" in
+    explain|plan) clean_text "$resp" ;;
+    *) clean_output "$resp" ;;
+  esac
 }
 
 # Generate and check: if the command fails the checks, send the problems back to the
@@ -761,6 +769,85 @@ cmd_explain() {
   printf '%s\n' "$out"
 }
 
+# --- multi-step plans --------------------------------------------------------
+# The model answers with numbered steps, each a description line and a "$ command"
+# line. parse_plan prints one step per line: "command<TAB>description".
+parse_plan() {
+  local line why="" cmd n=0
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+    case "$line" in
+      ""|'```'*) continue ;;
+      '$ '*|'`$ '*)
+        cmd="${line#\`}"; cmd=$(clean_output "${cmd#\$ }")
+        [ -n "$cmd" ] || continue
+        why="${why//$'\t'/ }"; cmd="${cmd//$'\t'/ }"
+        printf '%s\t%s\n' "$cmd" "$why"; why=""
+        n=$((n + 1)); [ "$n" -ge "$TERHM_PLAN_MAX" ] && break ;;
+      *)
+        line=$(printf '%s' "$line" | sed -E 's/^(\*\*)?(step[[:space:]]*)?[0-9]+[.):]?(\*\*)?[[:space:]]*//I; s/\*\*//g')
+        why="$line" ;;
+    esac
+  done
+}
+
+# Problems of a plan (empty = none): syntax errors, programs that are not installed
+# unless an earlier step installs something.
+check_plan() { # stdin: parsed plan
+  local cmd why problems="" p i=0 installs=0
+  while IFS=$'\t' read -r cmd why; do
+    i=$((i + 1))
+    if [ "$installs" = 1 ]; then
+      p=$(check_command "$cmd" | sed -E "s/'[^']*' is not installed\. //g")
+    else
+      p=$(check_command "$cmd")
+    fi
+    [ -n "$p" ] && problems+="step $i ($cmd): $p"
+    [[ $cmd == *install* || $cmd == *" -S "* || $cmd == *"curl "*"| "*sh* ]] && installs=1
+  done
+  printf '%s' "$problems"
+}
+
+#   terhm plan "request"                  print a plan: numbered steps, one command each
+#   cmd 2>&1 | terhm plan "request"       ...using the piped output too
+#   terhm plan --steps "request"          machine format for the shell plugins:
+#                                         "command<TAB>description" per line
+cmd_plan() {
+  local steps=0 req input="" msgs raw plan problems i cmd why
+  if [ "${1:-}" = --steps ]; then steps=1; shift; fi
+  [ "${1:-}" = -- ] && shift
+  req="$*"
+  if stdin_piped; then input=$(read_input); fi
+  if [ -z "${req//[[:space:]]/}" ]; then err 'empty request: terhm plan "what you want to do"'; return 2; fi
+  PROMPT_FILE=$(find_prompt plan) || { err "prompts/plan.txt not found (TERHM_HOME=$TERHM_HOME)"; return 2; }
+  msgs=$(add_msg '[]' user "$(with_input "$req" "$input")")
+  export TERHM_KIND=plan TERHM_PROGRESS_MSG="${TERHM_PROGRESS_MSG:-planning…}"
+  raw=$(generate "$msgs" "$TERHM_TEMPERATURE" low) || return $?
+  plan=$(printf '%s\n' "$raw" | parse_plan)
+  if [ "${TERHM_CHECK:-1}" = 1 ] && [ "$TERHM_RETRIES" -gt 0 ]; then
+    if [ -z "$plan" ]; then
+      problems="the answer has no '\$ command' lines. "
+    else
+      problems=$(printf '%s\n' "$plan" | check_plan)
+    fi
+    if [ -n "$problems" ]; then
+      msgs=$(add_msg "$msgs" assistant "$raw")
+      msgs=$(add_msg "$msgs" user "That plan does not work here: ${problems}Reply with the whole plan again, fixed, in the same format.")
+      raw=$(generate "$msgs" "$TERHM_TEMPERATURE" low) || return $?
+      plan=$(printf '%s\n' "$raw" | parse_plan)
+    fi
+  fi
+  if [ -z "$plan" ]; then err "the model produced no plan"; return 1; fi
+  if [ "$steps" = 1 ]; then printf '%s\n' "$plan"; return 0; fi
+  i=0
+  while IFS=$'\t' read -r cmd why; do
+    i=$((i + 1))
+    printf '%2d. %s\n    $ %s%s\n' "$i" "${why:-step $i}" "$cmd" \
+      "$(cmd_danger "$cmd" && printf '   ⚠ dangerous, check it')"
+  done <<< "$plan"
+  printf '\nIn the shell: type the request, then Ctrl+Alt+G to go through it step by step.\n'
+}
+
 # Internal, used by the "terhm ssh" proxy: reads {messages, temperature, effort} on stdin
 # and prints the answer of the local backends (first line: online / offline: why).
 cmd_complete() {
@@ -770,7 +857,7 @@ cmd_complete() {
     || { err "bad request"; return 2; }
   temp=$(printf '%s' "$body" | jq -r '.temperature // 0 | tonumber')
   effort=$(printf '%s' "$body" | jq -r '.effort // "minimal" | if test("^[a-z]+$") then . else "minimal" end')
-  TERHM_KIND=$(printf '%s' "$body" | jq -r 'if .kind == "explain" then "explain" else "command" end')
+  TERHM_KIND=$(printf '%s' "$body" | jq -r 'if .kind == "explain" or .kind == "plan" then .kind else "command" end')
   TERHM_PROGRESS=0 complete "$msgs" "$temp" "$effort"
 }
 
@@ -1031,7 +1118,9 @@ cmd_ssh() {
   mkdir -p "$tmp/bin" "$tmp/prompts" "$tmp/shell"
   cp "$SELF" "$tmp/bin/terhm"; chmod 755 "$tmp/bin/terhm"
   cp "$prompt" "$tmp/prompts/system.txt"
-  if p=$(find_prompt explain); then cp "$p" "$tmp/prompts/explain.txt"; fi
+  for p in explain plan; do
+    if p=$(find_prompt "$p"); then cp "$p" "$tmp/prompts/${p##*/}"; fi
+  done
   cp "$shdir"/terhm.bash "$shdir"/terhm.zsh "$shdir"/terhm.fish "$tmp/shell/"
   # local settings (sampling, dangerous regex...) without any API key, then the tunnel
   { [ -f "$CONFIG_FILE" ] && grep -v -e '# terhm ssh$' -e 'GEMINI_API_KEY' -e 'TERHM_GEMINI_KEY' "$CONFIG_FILE"
@@ -1065,6 +1154,7 @@ terhm $TERHM_VERSION
   terhm explain "command"   explain what a command does, and its risks
   CMD 2>&1 | terhm explain ["question"]
                             diagnose piped errors or logs and suggest what to run next
+  terhm plan "request"      a multi-step plan: numbered steps, one command each
   CMD 2>&1 | terhm ask "request"
                             propose a command, using the piped output too
   terhm danger "command"    exit 0 if the command looks dangerous
@@ -1082,6 +1172,7 @@ case "${1:-help}" in
   ask) shift; cmd_ask "$@" ;;
   fix) shift; cmd_fix "$@" ;;
   explain) shift; cmd_explain "$@" ;;
+  plan) shift; cmd_plan "$@" ;;
   danger) shift; if [ "${1:-}" = "--" ]; then shift; fi; cmd_danger "${1:-}" ;;
   context) cmd_context ;;
   status) cmd_status ;;

@@ -201,6 +201,26 @@ log '.messages[1].content' | grep -qF 'My question: why does it fail'; check "ex
 "$TERHM" explain >/dev/null 2>&1; check "explain: nothing -> exit 2" "2" "$?"
 check "explain online: low effort" "low" "$($G explain "ls" >/dev/null; log .reasoning_effort)"
 
+# multi-step plans
+out=$("$TERHM" plan --steps "set up a dir")
+check "plan: steps parsed (think, fences, numbering, backticks removed)" \
+  $'mkdir -p plandir\tMake the directory\nls -d plandir\tCheck it\nrm -rf plandir\tRemove it' "$out"
+check "plan: own prompt, context, several lines offline" "0|0|[]|700" \
+  "$(sys_prompt | grep -qF 'plan multi-step tasks'; echo $?)|$(sys_prompt | grep -qF 'cwd: '; echo $?)|$(log -c .stop)|$(log .max_tokens)"
+out=$("$TERHM" plan "set up a dir")
+check "plan: human output" "0|0|0" \
+  "$(grep -qxF ' 1. Make the directory' <<< "$out"; echo $?)|$(grep -qxF '    $ ls -d plandir' <<< "$out"; echo $?)|$(grep -qF 'rm -rf plandir   ⚠ dangerous' <<< "$out"; echo $?)"
+check "plan: missing program -> plan asked again" $'mkdir -p plandir\tMake the directory\nls -d plandir\tCheck it' \
+  "$("$TERHM" plan --steps "badplan")"
+log '.messages[-1].content' | grep -qF "step 1 (nosuchprogram123 -x): 'nosuchprogram123' is not installed"; check "plan: retry says which step" "0" "$?"
+check "plan: a tool installed by an earlier step is fine" "2|1" \
+  "$("$TERHM" plan --steps "installplan" | wc -l)|$(log '.messages[-1].content' | grep -qF 'does not work here'; echo $?)"
+"$TERHM" plan --steps "noplan" >/dev/null 2>&1; check "plan: no steps -> exit 1" "1" "$?"
+"$TERHM" plan >/dev/null 2>&1; check "plan: empty request -> exit 2" "2" "$?"
+printf 'E: Unable to locate package foo\n' | "$TERHM" plan --steps "set up foo" >/dev/null
+log '.messages[1].content' | grep -qF 'Unable to locate package foo'; check "plan: piped output sent" "0" "$?"
+check "plan online: low effort" "low" "$($G plan --steps "x" >/dev/null; log .reasoning_effort)"
+
 # server down
 TERHM_PORT=1 "$TERHM" ask "hello" >/dev/null 2>&1; check "server down -> exit 1" "1" "$?"
 "$TERHM" status; check "status ok" "0" "$?"
@@ -266,6 +286,8 @@ TERHM_OFFLINE=0 TEST_REMOTE_CMD="ask hello" TERHM_SSH_BIN="$T/ssh" TERHM_SSH_REM
 check "ssh: no model -> error shown on the remote" "0" "$(grep -qF 'no model configured' "$T/remote_cmd_err"; echo $?)"
 TEST_REMOTE_CMD="explain ls" TERHM_SSH_BIN="$T/ssh" TERHM_SSH_REMOTE_PORT=$RP "$TERHM" ssh myhost 2>/dev/null
 check "ssh: explain through the tunnel (several lines)" $'Lists files.\nSafe.|[]' "$(cat "$T/remote_out")|$(log -c .stop)"
+TEST_REMOTE_CMD="plan --steps x" TERHM_SSH_BIN="$T/ssh" TERHM_SSH_REMOTE_PORT=$RP "$TERHM" ssh myhost 2>/dev/null
+check "ssh: plan through the tunnel" "3|[]" "$(wc -l < "$T/remote_out")|$(log -c .stop)"
 TERHM_SSH_BIN="$T/ssh" "$TERHM" ssh myhost uptime
 check "ssh: remote command -> plain ssh" "myhost|uptime" "$(paste -sd'|' - < "$T/args")"
 TERHM_SSH_BIN="$T/ssh" "$TERHM" ssh -N -L 1:a:2 myhost
