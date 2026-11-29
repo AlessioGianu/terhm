@@ -226,17 +226,23 @@ A="env TERHM_GEMINI_KEY=goodkey TERHM_ALLOW_PLAN=1 $TERHM"
 check "auto: bigger task -> plan" $'#terhm-plan\necho plan-start\tStart\nls /nonexistent-terhm\tA step that fails\necho plan-done\tFinish' \
   "$($A ask "failplan" 2>/dev/null)"
 check "auto: multistep rules in the prompt, minimal effort" "0|minimal" \
-  "$(sys_prompt | grep -qF 'only when one command is not enough'; echo $?)|$(log .reasoning_effort)"
+  "$(sys_prompt | grep -qF 'EXCEPTION TO "ONE LINE"'; echo $?)|$(log .reasoning_effort)"
 check "auto: simple request -> one command" "find . -type f -size +100M -exec ls -lh {} +" "$($A ask "find files bigger than 100MB" 2>/dev/null)"
 check "auto: a one-step plan is just its command" "echo only-one" "$($A ask "oneplan" 2>/dev/null)"
 check "auto: plan with a missing program -> asked again" $'#terhm-plan\nmkdir -p plandir\tMake the directory\nls -d plandir\tCheck it' \
   "$($A ask "badplan" 2>/dev/null)"
-check "auto: retry keeps the multistep rules" "0" "$(sys_prompt | grep -qF 'only when one command is not enough'; echo $?)"
+check "auto: retry keeps the multistep rules" "0" "$(sys_prompt | grep -qF 'EXCEPTION TO "ONE LINE"'; echo $?)"
 check "auto: command that fails the check -> single-command retry" "ls -la" "$($A ask "copy to clipboard" 2>/dev/null)"
 check "auto: no plan for the alternative" "0|1" \
-  "$(TERHM_ALT=1 TERHM_PREV=ls $A ask "failplan" >/dev/null 2>&1; echo $?)|$(sys_prompt | grep -qF 'only when one command is not enough'; echo $?)"
+  "$(TERHM_ALT=1 TERHM_PREV=ls $A ask "failplan" >/dev/null 2>&1; echo $?)|$(sys_prompt | grep -qF 'EXCEPTION TO "ONE LINE"'; echo $?)"
 check "auto: offline only -> one command, no multistep rules" "ls|1" \
-  "$(TERHM_ALLOW_PLAN=1 "$TERHM" ask "failplan" 2>/dev/null)|$(sys_prompt | grep -qF 'only when one command is not enough'; echo $?)"
+  "$(TERHM_ALLOW_PLAN=1 "$TERHM" ask "failplan" 2>/dev/null)|$(sys_prompt | grep -qF 'EXCEPTION TO "ONE LINE"'; echo $?)"
+check "auto: a long && chain becomes a plan (plan prompt)" $'#terhm-plan\necho install\tInstall nginx\necho reload\tReload' "$($A ask "chainplan" 2>/dev/null)"
+check "auto: chain re-asked with the plan prompt" "0" "$(sys_prompt | grep -qF 'plan multi-step tasks'; echo $?)"
+check "auto: a short chain stays one command" "mkdir -p x && cd x" "$($A ask "plan shortchain" 2>/dev/null)"
+check "auto: one-line rule points to the exception" "0" "$($A ask "find files bigger than 100MB" >/dev/null 2>&1; sys_prompt | grep -qF 'except for multi-step tasks'; echo $?)"
+$A doctor | grep -qF 'step-by-step plans: on'; check "doctor: plans on" "0" "$?"
+TERHM_HOME=/nonexistent "$TERHM" doctor | grep -qF 'step-by-step plans: need Gemini'; check "doctor: plans need Gemini" "0" "$?"
 check "auto: TERHM_AUTO_PLAN=0 -> one command" "0" "$(TERHM_AUTO_PLAN=0 $A ask "failplan" 2>/dev/null | grep -c terhm-plan)"
 check "auto: without TERHM_ALLOW_PLAN (scripts) -> one command" "0" "$(TERHM_GEMINI_KEY=goodkey "$TERHM" ask "failplan" 2>/dev/null | grep -c terhm-plan)"
 
