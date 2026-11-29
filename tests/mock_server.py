@@ -11,15 +11,21 @@ def answer(body):
     users = [m["content"] for m in body["messages"] if m["role"] == "user"]
     req, last = users[0].lower(), users[-1].lower()
     sysmsg = body["messages"][0]["content"]
-    if "only when one command is not enough" in sysmsg and ("plan" in req or "set up" in req):
+    if 'EXCEPTION TO "ONE LINE"' in sysmsg and ("plan" in req or "set up" in req):
         if "does not work here" in last:
             return "1. Make the directory\n$ mkdir -p plandir\n2. Check it\n$ ls -d plandir"
         if "badplan" in req:
             return "1. Use a missing tool\n$ nosuchprogram123 -x\n2. Check\n$ ls"
         if "failplan" in req:
             return "1. **Start**\n$ echo plan-start\n2. A step that fails\n$ ls /nonexistent-terhm\n3. Finish\n$ echo plan-done"
+        if "chainplan" in req:
+            return "sudo apt-get install -y nginx && echo 'server {}' | sudo tee /etc/nginx/x.conf && sudo nginx -t && sudo systemctl reload nginx"
+        if "shortchain" in req:
+            return "mkdir -p x && cd x"
         if "oneplan" in req:
             return "1. Just one\n$ echo only-one"
+    if "plan multi-step tasks" in sysmsg and "chainplan" in req:
+        return "1. Install nginx\n$ echo install\n2. Reload\n$ echo reload"
     if "plan multi-step tasks" in sysmsg:
         if "noplan" in req: return "I cannot plan that."
         if "does not work here" in last:

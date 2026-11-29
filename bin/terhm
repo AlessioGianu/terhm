@@ -3,7 +3,7 @@
 # Usage: terhm ask "text" | terhm keys | terhm fix "command" | terhm explain "command" | terhm danger "command" | terhm context | terhm doctor | terhm status | terhm ssh host
 set -uo pipefail
 
-TERHM_VERSION="0.7.0"
+TERHM_VERSION="0.7.1"
 CONFIG_FILE="${TERHM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terhm/config}"
 # shellcheck disable=SC1090
 [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
@@ -37,6 +37,7 @@ CONFIG_FILE="${TERHM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terhm/config}"
 : "${TERHM_PLAN_TOKENS:=700}"    # offline model: max tokens of a plan
 : "${TERHM_PLAN_MAX:=10}"        # max steps in a plan
 : "${TERHM_AUTO_PLAN:=1}"        # Ctrl+G: the model may answer a bigger task with a step-by-step plan
+: "${TERHM_CHAIN_PLAN:=3}"       # ...and a single line chaining this many commands becomes a plan
 
 DEFAULT_DANGEROUS='(^|[;&|[:space:]])(sudo|su|doas|dd|mkfs[.a-z0-9]*|shred|wipefs|fdisk|parted)([[:space:]]|$)|rm[[:space:]]+(-[a-zA-Z]*[rf][a-zA-Z]*|--recursive|--force)|(chmod|chown)[[:space:]]+-[a-zA-Z]*R|>[[:space:]]*/dev/(sd|nvme|vd)|(curl|wget)[^|]*\|[[:space:]]*(sudo[[:space:]]+)?(ba|z)?sh|:\(\)[[:space:]]*\{'
 # system configuration that is easy to break and hard to undo: overwriting a file in /etc
@@ -477,7 +478,10 @@ system_prompt() {
   h="${h//\{\{SHELL\}\}/${TERHM_SHELL:-${SHELL##*/}}}"
   h="${h//\{\{PKG\}\}/${pkg:-unknown}}"
   # Ctrl+G (TERHM_KIND=auto): the model may answer with a multi-step plan instead
-  if [ "${TERHM_KIND:-}" = auto ] && p=$(find_prompt multistep); then h+=$'\n'$(cat "$p"); fi
+  if [ "${TERHM_KIND:-}" = auto ] && p=$(find_prompt multistep); then
+    h="${h/Output exactly one line:/Output exactly one line (except for multi-step tasks, see the EXCEPTION below):}"
+    h+=$'\n'$(cat "$p")
+  fi
   printf '%s\n\n%s' "$h" "$(build_context)"
 }
 
@@ -728,7 +732,26 @@ ask_auto() { # messages, temperature
     printf '#terhm-plan\n%s\n' "$plan"; return 0
   fi
   if [ "$n" = 1 ]; then first="${plan%%$'\t'*}"; else first=$(clean_output "$raw"); fi
+  # one long chain (a && b && c ...) is a multi-step task squeezed into one line:
+  # ask for a real plan with the plan prompt; keep the line if that fails
+  if [ "$(chain_parts "$first")" -ge "$TERHM_CHAIN_PLAN" ] && plan=$(plan_for "$msgs" 2>/dev/null) && [ -n "$plan" ]; then
+    printf '#terhm-plan\n%s\n' "$plan"; return 0
+  fi
   propose "$msgs" "$temp" minimal "$first"
+}
+
+# Number of commands chained with && or ; at the top level (quotes skipped roughly).
+chain_parts() {
+  printf '%s\n' "$1" | sed -E "s/'[^']*'//g; s/\"[^\"]*\"//g" | awk '{ print gsub(/&&|;/, "&") + 1 }'
+}
+
+# A plan for the request in $1 (messages) with the plan prompt, checked.
+plan_for() {
+  local raw plan
+  raw=$(PROMPT_FILE=$(find_prompt plan) && export PROMPT_FILE TERHM_KIND=plan && generate "$1" "$TERHM_TEMPERATURE" low) || return 1
+  plan=$(printf '%s\n' "$raw" | parse_plan)
+  [ "$(printf '%s\n' "$plan" | grep -c .)" -ge 2 ] || return 1
+  TERHM_KIND=plan PROMPT_FILE=$(find_prompt plan) plan_finish "$1" "$raw" "$plan"
 }
 
 # Checks a parsed plan and asks the model once more if it has problems.
@@ -974,6 +997,17 @@ cmd_doctor() {
   if [ $((online + offline)) = 0 ]; then
     printf '[FAIL] no model can answer right now\n'; ok=1
   fi
+  # step-by-step plans for bigger tasks (Ctrl+G)
+  if [ "$TERHM_AUTO_PLAN" != 1 ]; then
+    printf '[info] step-by-step plans: off (TERHM_AUTO_PLAN=%s)\n' "$TERHM_AUTO_PLAN"
+  elif ! find_prompt multistep >/dev/null || ! find_prompt plan >/dev/null; then
+    printf '[FAIL] step-by-step plans: prompts/multistep.txt not installed: rerun ./install.sh, then open a new terminal\n'; ok=1
+  elif [ "$online" != 1 ]; then
+    printf '[info] step-by-step plans: need Gemini (the offline model always gives one command)\n'
+  else
+    printf '[ok]   step-by-step plans: on (Ctrl+G on a bigger task)\n'
+  fi
+  printf '[info] version %s; open terminals keep the plugin they loaded: open a new one after ./install.sh\n' "$TERHM_VERSION"
   return $ok
 }
 
