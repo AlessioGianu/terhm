@@ -1,6 +1,8 @@
-# terhm - plugin fish. Default hotkey: Ctrl+G.
+# terhm - plugin fish. Default hotkeys: Ctrl+G (request -> command),
+# Alt+G (explain the command on the line; Alt+E already opens the editor in fish).
 status is-interactive; or return 0
 set -q TERHM_KEY; or set -g TERHM_KEY \cg
+set -q TERHM_EXPLAIN_KEY; or set -g TERHM_EXPLAIN_KEY \eg
 set -q TERHM_AUTOFIX; or set -g TERHM_AUTOFIX 1          # if the proposed command fails, propose a fix
 set -q TERHM_AUTOFIX_MAX; or set -g TERHM_AUTOFIX_MAX 3  # max automatic fixes in a row
 set -g _terhm_last_status 0
@@ -105,3 +107,25 @@ end
 
 bind $TERHM_KEY terhm_suggest
 bind -M insert $TERHM_KEY terhm_suggest 2>/dev/null
+
+# Alt+G: explains the command on the line (what it does, risks); the line stays as it is.
+function terhm_explain
+    set -l cmd (commandline)
+    echo >&2
+    if test -z (string trim -- "$cmd")
+        echo "terhm: put a command on the line and press Alt+G to explain it. For errors and logs: COMMAND 2>&1 | terhm explain" >&2
+        commandline -f repaint; return
+    end
+    printf '\e[2mterhm: explaining…\e[0m' >&2
+    set -l out (env TERHM_SHELL=fish TERHM_PROGRESS=1 TERHM_PROGRESS_MSG="explaining…" terhm explain "$cmd" 2>&1)
+    printf '\r\e[K' >&2
+    if test (count $out) -eq 0
+        echo "terhm: no response" >&2
+    else
+        printf '%s\n' $out >&2
+    end
+    commandline -f repaint
+end
+
+bind $TERHM_EXPLAIN_KEY terhm_explain
+bind -M insert $TERHM_EXPLAIN_KEY terhm_explain 2>/dev/null

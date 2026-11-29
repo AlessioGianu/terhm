@@ -1,6 +1,8 @@
-# terhm - plugin zsh. Default hotkey: Ctrl+G.
+# terhm - plugin zsh. Default hotkeys: Ctrl+G (request -> command),
+# Alt+E (explain the command on the line).
 [[ -o interactive ]] || return 0
 : "${TERHM_KEY:=^G}"
+: "${TERHM_EXPLAIN_KEY:=^[e}"  # Alt+E
 : "${TERHM_AUTOFIX:=1}"        # if the proposed command fails, propose a fix right away
 : "${TERHM_AUTOFIX_MAX:=3}"    # max automatic fixes in a row
 typeset -g _terhm_orig="" _terhm_out="" _terhm_hn=""
@@ -79,3 +81,18 @@ $msg}"
 zle -N terhm-suggest
 bindkey -M emacs "$TERHM_KEY" terhm-suggest
 bindkey -M viins "$TERHM_KEY" terhm-suggest
+
+# Alt+E: explains the command on the line (what it does, risks); the line stays as it is.
+terhm-explain() {
+  local out
+  if [[ -z ${BUFFER//[[:space:]]/} ]]; then
+    zle -M "terhm: put a command on the line and press Alt+E to explain it. For errors and logs: COMMAND 2>&1 | terhm explain"
+    return 0
+  fi
+  zle -R "terhm: explaining… [$(command terhm mode 2>/dev/null)]"
+  out=$(TERHM_SHELL=zsh command terhm explain "$BUFFER" 2>&1)
+  zle -M "${out:-terhm: no response}"
+}
+zle -N terhm-explain
+bindkey -M emacs "$TERHM_EXPLAIN_KEY" terhm-explain
+bindkey -M viins "$TERHM_EXPLAIN_KEY" terhm-explain

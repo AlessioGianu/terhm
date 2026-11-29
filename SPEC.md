@@ -18,7 +18,7 @@
 
 - Writing a terminal emulator from scratch.
 - Running commands automatically: **the user always presses Enter**.
-- General chat or an autonomous agent. The project does one thing: propose commands.
+- General chat or an autonomous agent. The project proposes commands, and explains commands and errors in a few lines; it never runs them.
 - Sending data to cloud services or collecting telemetry.
 
 ## 3. Architecture
@@ -53,6 +53,10 @@
 | F9 | The service starts automatically at boot (even without a graphical login). |
 | F10 | If the daemon does not respond, the plugin shows a clear message and does not block the shell (5 s timeout). |
 | F11 | `terhm ssh host` opens an SSH session where the hotkey works on the remote host, using the models of the local machine through a reverse tunnel and a local proxy (the API key stays local); nothing is installed permanently on the remote. |
+| F12 | The context includes the system: init, failed units, package managers, network stack, firewall tool, sudo, almost full disks. |
+| F13 | Output piped into `terhm ask` / `terhm explain` (errors, logs) is sent with the request: last lines only, colors removed, secrets redacted. |
+| F14 | `terhm explain` and `Alt+E` (`Alt+G` in fish) explain a command and its risks, or diagnose piped output and suggest the next command. |
+| F15 | Risky system configuration (overwriting `/etc` or rc files, `usermod -G` without `-a`, firewall flush, stopping ssh/network, deleting users) gets the dangerous-command warning. |
 
 ## 5. Non-functional requirements
 
@@ -181,7 +185,7 @@ terhm/
 | **v0.4** | .deb and AUR packages, automated releases |
 | **v1.0** | Complete documentation, benchmarks, selectable alternative models |
 
-Future ideas: command explanation (`Ctrl+E`), proposal history, choosing among several alternatives, GPU support (Vulkan/CUDA), adapting to the system language.
+Future ideas: proposal history, choosing among several alternatives, GPU support (Vulkan/CUDA), adapting to the system language.
 
 ## 15. Known risks
 
