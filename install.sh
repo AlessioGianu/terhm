@@ -258,7 +258,7 @@ fi
 # --- 4. project files -----------------------------------------------------
 install -m 0755 "$REPO_DIR/bin/terhm" "$BIN_DIR/terhm"
 install -m 0644 "$REPO_DIR"/shell/terhm.* "$DATA_DIR/shell/"
-install -m 0644 "$REPO_DIR/prompts/system.txt" "$REPO_DIR/prompts/explain.txt" "$DATA_DIR/prompts/"
+install -m 0644 "$REPO_DIR/prompts/system.txt" "$REPO_DIR/prompts/explain.txt" "$REPO_DIR/prompts/plan.txt" "$DATA_DIR/prompts/"
 rm -f "$DATA_DIR/prompts/hints.txt"   # older versions
 [ -f "$CONF_DIR/config" ] || install -m 0644 "$REPO_DIR/config/terhm.conf" "$CONF_DIR/config"
 # settings of older versions (model choice, Qwen reasoning), then whether the offline model is there

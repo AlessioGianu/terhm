@@ -27,6 +27,35 @@ $ make 2>&1 | terhm ask "fix it"        ← proposes a command that addresses th
 $ sudo sed -i 's/x/y/' /etc/ssh/sshd_config   ← press Alt+E: what it does and the risks, before Enter
 ```
 
+### Multi-step plans
+
+For tasks that take several commands (set up a service, a dev environment, debug a problem step by step), type the task and press **Ctrl+Alt+G** (or start it with `plan:` and press Ctrl+G). terhm shows the plan and puts step 1 on the command line:
+
+```
+$ set up nginx and open it in the firewall      ← Ctrl+Alt+G
+terhm plan: set up nginx and open it in the firewall
+ › 1. Install nginx
+      $ sudo apt-get install -y nginx
+   2. Allow HTTP in the firewall
+      $ sudo ufw allow 'Nginx HTTP'
+   3. Check the configuration and start nginx
+      $ sudo nginx -t && sudo systemctl enable --now nginx
+   4. Verify that it answers
+      $ curl -sI http://localhost | head -n1
+$ sudo apt-get install -y nginx                 ← press Enter when you're happy with it
+```
+
+Every step still runs only when you press Enter. When a step succeeds, the next one appears on the line by itself. When a step fails, a fix appears, the same way as for a single command. Once the fix works, the plan carries on.
+
+| In a plan | Result |
+|---|---|
+| `Enter` on the step | Runs it; the next step appears when it succeeds |
+| Edit the step, then `Enter` | Still counts as that step (if it runs the same program) |
+| `Ctrl+Alt+G` on the step | Skips it |
+| Run something else | Pauses the plan; `Ctrl+Alt+G` on an empty line shows the plan (✓ done, › current) and puts the current step back |
+
+`terhm plan "task"` prints a plan without the shell. It also takes piped output: `apt-get install foo 2>&1 | terhm plan "fix this"`. Plans have 2 to 10 steps (`TERHM_PLAN_MAX`). Each step is checked the same way as a single command: the syntax is checked, and programs must be installed unless an earlier step installs something. If the check fails, the model is asked for the plan again. Over `terhm ssh` it works the same.
+
 ## Installation
 
 ```bash
@@ -54,6 +83,7 @@ Useful options: `--yes`, `--gemini-key KEY` (or `GEMINI_API_KEY=... ./install.sh
 | `Ctrl+G` on the command just proposed | `terhm ›` appears: a new request, or empty Enter for an alternative |
 | `Ctrl+G` on an empty line after an error, then empty Enter | Proposes a fix for the last failed command |
 | Run a proposed command and it **fails** | The fix appears by itself on the next line (up to 3 times in a row) |
+| Type a task + `Ctrl+Alt+G` (or `plan: task` + `Ctrl+G`) | A step-by-step plan, one step at a time on the line (see above) |
 | `Alt+E` (`Alt+G` in fish) on a command | Explains what it does and its risks above the prompt; the line stays as it is |
 | `COMMAND 2>&1 \| terhm explain` | Diagnoses the error or log and ends with a suggested command (`$ ...`) |
 | `COMMAND 2>&1 \| terhm ask "request"` | Proposes a command that uses that output (e.g. `journalctl -u x -b \| terhm ask "fix it"`) |
@@ -68,7 +98,7 @@ If the command looks dangerous, a warning is shown. That covers `rm -rf`, `sudo`
 
 **Piped output**: when something is piped into `terhm ask` or `terhm explain`, only the last `TERHM_INPUT_LINES` lines (default 80, at most `TERHM_INPUT_CHARS`=6000 characters) are sent. Colors are removed, and anything that looks like a secret is replaced with `[redacted]`: `password=`, `token:`, `api_key`, `Authorization:` headers, Google/AWS/GitHub/GitLab/Slack/OpenAI-style keys, passwords in URLs, private key blocks. Redaction is best effort, so don't pipe files full of secrets.
 
-Commands: `terhm ask "..."`, `terhm explain "command"` (or piped output), `terhm fix --status N -- "command"`, `terhm context` (shows what is sent to the model from the current directory), `terhm doctor` (checks the key, Gemini and the offline model), `terhm status`, `terhm mode` (which model will answer), `terhm ssh host` (see below).
+Commands: `terhm ask "..."`, `terhm plan "task"`, `terhm explain "command"` (or piped output), `terhm fix --status N -- "command"`, `terhm context` (shows what is sent to the model from the current directory), `terhm doctor` (checks the key, Gemini and the offline model), `terhm status`, `terhm mode` (which model will answer), `terhm ssh host` (see below).
 
 ## Over SSH
 
@@ -76,7 +106,7 @@ Commands: `terhm ask "..."`, `terhm explain "command"` (or piped output), `terhm
 terhm ssh user@server          # same arguments as ssh
 ```
 
-Opens a normal SSH session with Ctrl+G (and Alt+E) working on the remote host. The models are used from **your** machine: terhm starts a small local proxy for the session (needs `python3` locally) and a reverse tunnel (`ssh -R`) to it, and sends a small bundle (the `terhm` script, the prompt and the shell plugins) inside the ssh command. It is unpacked in `~/.cache/terhm/ssh/` on the remote, and your usual login shell (bash, zsh or fish) starts with your own config plus the plugin. Nothing is installed on the remote, no model is downloaded there and **your Gemini API key never leaves your machine**; the context (directory, project, installed tools) is the remote's. Gemini → offline fallback works the same way.
+Opens a normal SSH session with Ctrl+G (and Alt+E, Ctrl+Alt+G) working on the remote host. The models are used from **your** machine: terhm starts a small local proxy for the session (needs `python3` locally) and a reverse tunnel (`ssh -R`) to it, and sends a small bundle (the `terhm` script, the prompt and the shell plugins) inside the ssh command. It is unpacked in `~/.cache/terhm/ssh/` on the remote, and your usual login shell (bash, zsh or fish) starts with your own config plus the plugin. Nothing is installed on the remote, no model is downloaded there and **your Gemini API key never leaves your machine**; the context (directory, project, installed tools) is the remote's. Gemini → offline fallback works the same way.
 
 - The remote needs only `bash` and `curl` (no `jq`), and must allow port forwarding (`AllowTcpForwarding`, on by default). If something is missing, you get a normal shell and a message saying why.
 - With a remote command (`terhm ssh host uptime`) or `-N`/`-T`/`-W`, it is just `ssh`.
@@ -85,7 +115,7 @@ Opens a normal SSH session with Ctrl+G (and Alt+E) working on the remote host. T
 
 ## Configuration
 
-`~/.config/terhm/config` (see `config/terhm.conf`): mode (`TERHM_MODE=auto|online|offline`), Gemini model and timeout (`TERHM_GEMINI_MODEL`, `TERHM_GEMINI_TIMEOUT`, default 15 s before falling back), offline model port, timeout and sampling, number of context files, retries, regex of dangerous commands. To change the hotkey set `TERHM_KEY` before the plugin's `source` (zsh `'^X'`, bash `'\C-x'`, fish `\cx`); for the explain key `TERHM_EXPLAIN_KEY` (default zsh `'^[e'`, bash `'\ee'`, fish `\eg`).
+`~/.config/terhm/config` (see `config/terhm.conf`): mode (`TERHM_MODE=auto|online|offline`), Gemini model and timeout (`TERHM_GEMINI_MODEL`, `TERHM_GEMINI_TIMEOUT`, default 15 s before falling back), offline model port, timeout and sampling, number of context files, retries, regex of dangerous commands. To change the hotkey set `TERHM_KEY` before the plugin's `source` (zsh `'^X'`, bash `'\C-x'`, fish `\cx`); for the explain key `TERHM_EXPLAIN_KEY` (default zsh `'^[e'`, bash `'\ee'`, fish `\eg`); for the plan key `TERHM_PLAN_KEY` (default zsh `'^[^G'`, bash `'\e\C-g'`, fish `\e\cg`).
 
 ## How it works
 
@@ -93,7 +123,7 @@ Opens a normal SSH session with Ctrl+G (and Alt+E) working on the remote host. T
 Ctrl+G → shell plugin → terhm ask → Gemini (OpenAI-compatible API) ──fails?──▶ llama-server 127.0.0.1:11500 (nl2sh-1.5b) → command in the buffer
 ```
 
-- System prompt in `prompts/system.txt` (OS, shell and how to use the context). It includes rules for system configuration: use drop-in files (`/etc/sysctl.d/`, `sshd_config.d/`, `systemctl edit`), back up a file in `/etc` before `sed -i`, write root files with `sudo tee`, append to rc files with `>>`, `usermod -aG`, validate configs (`nginx -t`, `sshd -t`) before reloading, and make changes that survive a reboot. Explanations use `prompts/explain.txt` (at most 10 lines, in the language of the request, with the suggested command last). The offline nl2sh model is trained for commands, so its explanations are much weaker than Gemini's. Gemini answers with minimal reasoning (`reasoning_effort: minimal`) and reasons a little more (`low`) for the alternative, the fix of a failed command and a command that fails the checks. The offline model uses the nl2sh model card's settings (temperature 0, `top_k` 40, `top_p` 0.9, one line). The API key is sent in a header read from a pipe, so it never shows up in the process list.
+- System prompt in `prompts/system.txt` (OS, shell and how to use the context). It includes rules for system configuration: use drop-in files (`/etc/sysctl.d/`, `sshd_config.d/`, `systemctl edit`), back up a file in `/etc` before `sed -i`, write root files with `sudo tee`, append to rc files with `>>`, `usermod -aG`, validate configs (`nginx -t`, `sshd -t`) before reloading, and make changes that survive a reboot. Plans use `prompts/plan.txt` (non-interactive commands that work in a fresh shell, a check or backup first, a verification step last). Explanations use `prompts/explain.txt` (at most 10 lines, in the language of the request, with the suggested command last). The offline nl2sh model is trained for commands, so its explanations and plans are much weaker than Gemini's. Gemini answers with minimal reasoning (`reasoning_effort: minimal`) and reasons a little more (`low`) for the alternative, the fix of a failed command and a command that fails the checks. The offline model uses the nl2sh model card's settings (temperature 0, `top_k` 40, `top_p` 0.9, one line). The API key is sent in a header read from a pipe, so it never shows up in the process list.
 - Context sent (see it with `terhm context`):
   - directory, git branch and number of changed files, first 40 entries of the directory (directories first, then files, hidden ones last);
   - **project**, in the current directory and at the git root: make targets, docker compose services, Dockerfiles, npm/pnpm/yarn/bun scripts, python tool (pip, uv, poetry, pipenv) and virtualenv, cmake, cargo, go, maven, gradle, helm, terraform…;
