@@ -29,10 +29,10 @@ $ sudo sed -i 's/x/y/' /etc/ssh/sshd_config   ← press Alt+E: what it does and 
 
 ### Multi-step plans
 
-For tasks that take several commands (set up a service, a dev environment, debug a problem step by step), type the task and press **Ctrl+Alt+G** (or start it with `plan:` and press Ctrl+G). terhm shows the plan and puts step 1 on the command line:
+There is only one key: **Ctrl+G**. If the task fits in one command, you get that command. If it really needs several (set up a service, a dev environment, install then configure, debug step by step), the model answers with a plan instead. terhm shows the plan and puts step 1 on the command line:
 
 ```
-$ set up nginx and open it in the firewall      ← Ctrl+Alt+G
+$ set up nginx and open it in the firewall      ← Ctrl+G
 terhm plan: set up nginx and open it in the firewall
  › 1. Install nginx
       $ sudo apt-get install -y nginx
@@ -45,16 +45,17 @@ terhm plan: set up nginx and open it in the firewall
 $ sudo apt-get install -y nginx                 ← press Enter when you're happy with it
 ```
 
-Every step still runs only when you press Enter. When a step succeeds, the next one appears on the line by itself. When a step fails, a fix appears, the same way as for a single command. Once the fix works, the plan carries on.
+Every step still runs only when you press Enter. After each step terhm checks the result (the exit code). When a step succeeds, the next one appears on the line by itself. When a step fails, a fix appears, the same way as for a single command. Once the fix works, the plan carries on. terhm doesn't read the output of the commands you run; for that, pipe it: `COMMAND 2>&1 | terhm explain`.
 
 | In a plan | Result |
 |---|---|
 | `Enter` on the step | Runs it; the next step appears when it succeeds |
 | Edit the step, then `Enter` | Still counts as that step (if it runs the same program) |
-| `Ctrl+Alt+G` on the step | Skips it |
-| Run something else | Pauses the plan; `Ctrl+Alt+G` on an empty line shows the plan (✓ done, › current) and puts the current step back |
+| `Ctrl+G` on the step | An alternative for that step |
+| Run something else | Pauses the plan; `Ctrl+G` on an empty line shows the plan (✓ done, › current) and puts the current step back |
+| A new request with `Ctrl+G` | Ends the plan |
 
-`terhm plan "task"` prints a plan without the shell. It also takes piped output: `apt-get install foo 2>&1 | terhm plan "fix this"`. Plans have 2 to 10 steps (`TERHM_PLAN_MAX`). Each step is checked the same way as a single command: the syntax is checked, and programs must be installed unless an earlier step installs something. If the check fails, the model is asked for the plan again. Over `terhm ssh` it works the same.
+Plans need Gemini (the small offline model always gives one command); turn them off with `TERHM_AUTO_PLAN=0`. `terhm plan "task"` prints a plan without the shell, even for a small task. It also takes piped output: `apt-get install foo 2>&1 | terhm plan "fix this"`. Plans have 2 to 10 steps (`TERHM_PLAN_MAX`). Each step is checked the same way as a single command: the syntax is checked, and programs must be installed unless an earlier step installs something. If the check fails, the model is asked for the plan again. Over `terhm ssh` it works the same.
 
 ## Installation
 
@@ -83,7 +84,7 @@ Useful options: `--yes`, `--gemini-key KEY` (or `GEMINI_API_KEY=... ./install.sh
 | `Ctrl+G` on the command just proposed | `terhm ›` appears: a new request, or empty Enter for an alternative |
 | `Ctrl+G` on an empty line after an error, then empty Enter | Proposes a fix for the last failed command |
 | Run a proposed command and it **fails** | The fix appears by itself on the next line (up to 3 times in a row) |
-| Type a task + `Ctrl+Alt+G` (or `plan: task` + `Ctrl+G`) | A step-by-step plan, one step at a time on the line (see above) |
+| Type a bigger task + `Ctrl+G` | A step-by-step plan, one step at a time on the line (see above) |
 | `Alt+E` (`Alt+G` in fish) on a command | Explains what it does and its risks above the prompt; the line stays as it is |
 | `COMMAND 2>&1 \| terhm explain` | Diagnoses the error or log and ends with a suggested command (`$ ...`) |
 | `COMMAND 2>&1 \| terhm ask "request"` | Proposes a command that uses that output (e.g. `journalctl -u x -b \| terhm ask "fix it"`) |
@@ -108,7 +109,7 @@ Commands: `terhm ask "..."`, `terhm plan "task"`, `terhm keys`, `terhm explain "
 terhm ssh user@server          # same arguments as ssh
 ```
 
-Opens a normal SSH session with Ctrl+G (and Alt+E, Ctrl+Alt+G) working on the remote host. The models are used from **your** machine: terhm starts a small local proxy for the session (needs `python3` locally) and a reverse tunnel (`ssh -R`) to it, and sends a small bundle (the `terhm` script, the prompt and the shell plugins) inside the ssh command. It is unpacked in `~/.cache/terhm/ssh/` on the remote, and your usual login shell (bash, zsh or fish) starts with your own config plus the plugin. Nothing is installed on the remote, no model is downloaded there and **your Gemini API key never leaves your machine**; the context (directory, project, installed tools) is the remote's. Gemini → offline fallback works the same way.
+Opens a normal SSH session with Ctrl+G (plans included) and Alt+E working on the remote host. The models are used from **your** machine: terhm starts a small local proxy for the session (needs `python3` locally) and a reverse tunnel (`ssh -R`) to it, and sends a small bundle (the `terhm` script, the prompt and the shell plugins) inside the ssh command. It is unpacked in `~/.cache/terhm/ssh/` on the remote, and your usual login shell (bash, zsh or fish) starts with your own config plus the plugin. Nothing is installed on the remote, no model is downloaded there and **your Gemini API key never leaves your machine**; the context (directory, project, installed tools) is the remote's. Gemini → offline fallback works the same way.
 
 - The remote needs only `bash` and `curl` (no `jq`), and must allow port forwarding (`AllowTcpForwarding`, on by default). If something is missing, you get a normal shell and a message saying why.
 - With a remote command (`terhm ssh host uptime`) or `-N`/`-T`/`-W`, it is just `ssh`.
@@ -117,7 +118,7 @@ Opens a normal SSH session with Ctrl+G (and Alt+E, Ctrl+Alt+G) working on the re
 
 ## Configuration
 
-`~/.config/terhm/config` (see `config/terhm.conf`): mode (`TERHM_MODE=auto|online|offline`), Gemini model and timeout (`TERHM_GEMINI_MODEL`, `TERHM_GEMINI_TIMEOUT`, default 15 s before falling back), offline model port, timeout and sampling, number of context files, retries, regex of dangerous commands. To change the hotkey set `TERHM_KEY` before the plugin's `source` (zsh `'^X'`, bash `'\C-x'`, fish `\cx`); for the explain key `TERHM_EXPLAIN_KEY` (default zsh `'^[e'`, bash `'\ee'`, fish `\eg`); for the plan key `TERHM_PLAN_KEY` (default zsh `'^[^G'`, bash `'\e\C-g'`, fish `\e\cg`).
+`~/.config/terhm/config` (see `config/terhm.conf`): mode (`TERHM_MODE=auto|online|offline`), Gemini model and timeout (`TERHM_GEMINI_MODEL`, `TERHM_GEMINI_TIMEOUT`, default 15 s before falling back), offline model port, timeout and sampling, number of context files, retries, regex of dangerous commands. To change the hotkey set `TERHM_KEY` before the plugin's `source` (zsh `'^X'`, bash `'\C-x'`, fish `\cx`); for the explain key `TERHM_EXPLAIN_KEY` (default zsh `'^[e'`, bash `'\ee'`, fish `\eg`).
 
 ## How it works
 

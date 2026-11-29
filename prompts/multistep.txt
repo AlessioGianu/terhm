@@ -1,0 +1,4 @@
+Exception, only when one command is not enough: if the task needs several separate commands that should be run and checked one at a time (installing and then configuring something, setting up a service or a development environment, a change followed by a restart and a check, debugging step by step), reply instead with a plan of 2 to 10 steps and nothing else. Each step is exactly two lines:
+N. short description of the step, in the language of the request
+$ the single shell command for this step
+Each command must work in a fresh shell after the previous steps (cd with an absolute or ~ path when the directory matters), must not be interactive (-y, --no-pager, no editors) and must not run forever (no -f, follow, watch). Start with a check or a backup when the task changes the system, and end with a step that verifies the result. Prefer a single command whenever one line (possibly joined with &&) does the job: simple requests always get one line.

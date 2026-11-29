@@ -10,7 +10,17 @@ LOG = os.environ.get("MOCK_LOG", "/tmp/terhm_mock.log")
 def answer(body):
     users = [m["content"] for m in body["messages"] if m["role"] == "user"]
     req, last = users[0].lower(), users[-1].lower()
-    if "plan multi-step tasks" in body["messages"][0]["content"]:
+    sysmsg = body["messages"][0]["content"]
+    if "only when one command is not enough" in sysmsg and ("plan" in req or "set up" in req):
+        if "does not work here" in last:
+            return "1. Make the directory\n$ mkdir -p plandir\n2. Check it\n$ ls -d plandir"
+        if "badplan" in req:
+            return "1. Use a missing tool\n$ nosuchprogram123 -x\n2. Check\n$ ls"
+        if "failplan" in req:
+            return "1. **Start**\n$ echo plan-start\n2. A step that fails\n$ ls /nonexistent-terhm\n3. Finish\n$ echo plan-done"
+        if "oneplan" in req:
+            return "1. Just one\n$ echo only-one"
+    if "plan multi-step tasks" in sysmsg:
         if "noplan" in req: return "I cannot plan that."
         if "does not work here" in last:
             return "1. Make the directory\n$ mkdir -p plandir\n2. Check it\n$ ls -d plandir"
@@ -71,7 +81,9 @@ class H(BaseHTTPRequestHandler):
             if body.get("model") == "down": return self._err(503, "overloaded")
         out = answer(body)
         # alternative at 0.7
-        if body.get("temperature", 0) > 0.65 and out and "</think>" not in out: out += " # alt"
+        last = [m["content"] for m in body["messages"] if m["role"] == "user"][-1].lower()
+        if (body.get("temperature", 0) > 0.65 or "different command" in last) and out and "</think>" not in out:
+            out += " # alt"
         self._send({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": out}}]})
 
 HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()

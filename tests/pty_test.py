@@ -9,7 +9,8 @@ time.sleep(0.7)
 home = tempfile.mkdtemp()
 env = dict(os.environ, HOME=home, TERHM_PORT=port, TERHM_HOME=ROOT, TERM="xterm",
            PATH=f"{ROOT}/bin:" + os.environ["PATH"], XDG_CONFIG_HOME=home + "/.config",
-           MOCK_LOG=home + "/mock.log")
+           MOCK_LOG=home + "/mock.log", TERHM_GEMINI_KEY="goodkey", TERHM_GEMINI_MODEL="gemini-test",
+           TERHM_GEMINI_URL=f"http://127.0.0.1:{port}/gemini")
 
 def read_for(fd, secs):
     out = b""; end = time.time() + secs
@@ -69,10 +70,10 @@ def run(name, argv):
     res["explain"] = step("\x1bg" if name == "fish" else "\x1be", 4)
     res["explain_run"] = step("\r", 2)
     clear()
-    # multi-step plan: Ctrl+Alt+G shows the plan and puts step 1 on the line; each step
+    # a bigger task: Ctrl+G gets a plan, shows it and puts step 1 on the line; each step
     # runs with Enter, the next one appears by itself, a failed step gets a fix
     step("failplan")
-    res["plan"] = step("\x1b\x07", 4)
+    res["plan"] = step("\x07", 4)
     res["plan_1"] = step("\r", 4)          # echo plan-start -> step 2 on the line
     res["plan_2"] = step("\r", 5)          # ls /nonexistent-terhm fails -> fix on the line
     res["plan_fix"] = step("\r", 4)        # echo fixed -> step 3 on the line
@@ -86,7 +87,7 @@ def run(name, argv):
         ("dangerous command warning", "rm -rf build/" in res["danger"] and "dangerous" in res["danger"]),
         ("Alt+E explains the command on the line", "Lists files." in res["explain"] and "Safe." in res["explain"]),
         ("the explained line is kept and runs", re.search(r"[\r\n]explained\r?\n", res["explain_run"]) is not None),
-        ("Ctrl+Alt+G shows the plan, step 1 on the line", "1. Start" in res["plan"] and "3. Finish" in res["plan"] and "echo plan-start" in res["plan"]),
+        ("Ctrl+G on a bigger task shows a plan, step 1 on the line", "1. Start" in res["plan"] and "3. Finish" in res["plan"] and "echo plan-start" in res["plan"]),
         ("plan: step runs, next step appears", re.search(r"[\r\n]plan-start\r?\n", res["plan_1"]) is not None and "ls /nonexistent-terhm" in res["plan_1"]),
         ("plan: failed step gets a fix", "echo fixed" in res["plan_2"]),
         ("plan: after the fix, the next step", re.search(r"[\r\n]fixed\r?\n", res["plan_fix"]) is not None and "echo plan-done" in res["plan_fix"]),
