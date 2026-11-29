@@ -1,8 +1,10 @@
-# terhm - plugin bash (readline). Default hotkey: Ctrl+G.
+# terhm - plugin bash (readline). Default hotkeys: Ctrl+G (request -> command),
+# Alt+E (explain the command on the line).
 # Note: inside functions called from "bind -x" do NOT use $(<file): in bash 5.2 it
 # corrupts the parser buffer and the next line is executed incorrectly.
 [[ $- == *i* ]] || return 0
 : "${TERHM_KEY:=\\C-g}"
+: "${TERHM_EXPLAIN_KEY:=\\ee}"  # Alt+E
 : "${TERHM_AUTOFIX:=1}"        # if the proposed command fails, propose a fix right away
 : "${TERHM_AUTOFIX_MAX:=3}"    # max automatic fixes in a row
 _terhm_orig=""; _terhm_out=""; _terhm_fix=""; _terhm_tries=0; _terhm_hn=""; TERHM_LAST_STATUS=0
@@ -199,3 +201,16 @@ _terhm_suggest() {
 }
 bind -x "\"$TERHM_KEY\": _terhm_suggest"
 bind -x '"\e[0n": _terhm_inject'
+
+# Alt+E: explains the command on the line (what it does, risks); the line stays as it is.
+_terhm_explain() {
+  local out
+  printf '\r\e[K' >&2
+  if [[ -z ${READLINE_LINE//[[:space:]]/} ]]; then
+    printf '\e[2mterhm: put a command on the line and press Alt+E to explain it. For errors and logs: COMMAND 2>&1 | terhm explain\e[0m\n' >&2
+    return 0
+  fi
+  out=$(TERHM_SHELL=bash TERHM_PROGRESS=1 TERHM_PROGRESS_MSG="explaining…" command terhm explain "$READLINE_LINE" 2>&1)
+  printf '\r\e[K%s\n' "${out:-terhm: no response}" >&2
+}
+bind -x "\"$TERHM_EXPLAIN_KEY\": _terhm_explain"

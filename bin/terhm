@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # terhm - turns natural language into shell commands with Gemini, or a local offline model.
-# Usage: terhm ask "text" | terhm fix "command" | terhm danger "command" | terhm context | terhm doctor | terhm status | terhm ssh host
+# Usage: terhm ask "text" | terhm fix "command" | terhm explain "command" | terhm danger "command" | terhm context | terhm doctor | terhm status | terhm ssh host
 set -uo pipefail
 
-TERHM_VERSION="0.4.0"
+TERHM_VERSION="0.5.0"
 CONFIG_FILE="${TERHM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terhm/config}"
 # shellcheck disable=SC1090
 [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
@@ -30,8 +30,20 @@ CONFIG_FILE="${TERHM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terhm/config}"
 : "${TERHM_TOP_K:=40}"; : "${TERHM_TOP_P:=0.9}"
 : "${TERHM_PROJECT_CONTEXT:=1}"  # project type, build targets, scripts, services, ROS 2 workspace
 : "${TERHM_TOOLS_CONTEXT:=1}"    # developer tools installed on the system
+: "${TERHM_SYSTEM_CONTEXT:=1}"   # init, failed services, package managers, network, firewall, full disks
+: "${TERHM_INPUT_LINES:=80}"     # piped output (logs, errors): how many last lines to send
+: "${TERHM_INPUT_CHARS:=6000}"   # ...and at most this many characters
+: "${TERHM_EXPLAIN_TOKENS:=400}" # offline model: max tokens of an explanation
 
 DEFAULT_DANGEROUS='(^|[;&|[:space:]])(sudo|su|doas|dd|mkfs[.a-z0-9]*|shred|wipefs|fdisk|parted)([[:space:]]|$)|rm[[:space:]]+(-[a-zA-Z]*[rf][a-zA-Z]*|--recursive|--force)|(chmod|chown)[[:space:]]+-[a-zA-Z]*R|>[[:space:]]*/dev/(sd|nvme|vd)|(curl|wget)[^|]*\|[[:space:]]*(sudo[[:space:]]+)?(ba|z)?sh|:\(\)[[:space:]]*\{'
+# system configuration that is easy to break and hard to undo: overwriting a file in /etc
+# or a shell rc file (> instead of >>, tee without -a), flushing the firewall, stopping
+# ssh or the network (locks you out of a remote machine), deleting users
+DEFAULT_DANGEROUS+='|(^|[^>&0-9])>[[:space:]]*(/etc/|(~|\$HOME|\$\{HOME\})/\.(bashrc|zshrc|profile|bash_profile|zprofile|config/fish/config\.fish))'
+DEFAULT_DANGEROUS+='|(^|[;&|[:space:]])tee[[:space:]]+(-[^a[:space:]-]+[[:space:]]+)*/etc/'
+DEFAULT_DANGEROUS+='|ip6?tables[^|;&]*[[:space:]](-F|--flush|-X)([[:space:]]|$)|nft[[:space:]]+flush[[:space:]]+ruleset|ufw[[:space:]]+(--force[[:space:]]+)?(disable|reset)'
+DEFAULT_DANGEROUS+='|systemctl[[:space:]]+(stop|disable|mask)[[:space:]]+(--now[[:space:]]+)?(ssh|sshd|NetworkManager|systemd-networkd|networking)(\.service)?([[:space:]]|$)'
+DEFAULT_DANGEROUS+='|(^|[;&|[:space:]])(userdel|deluser|passwd[[:space:]]+-d)([[:space:]]|$)'
 : "${TERHM_DANGEROUS:=$DEFAULT_DANGEROUS}"
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
@@ -59,9 +71,9 @@ fi
 
 err() { printf 'terhm: %s\n' "$*" >&2; }
 
-find_prompt() {
-  local p
-  for p in "$TERHM_HOME/prompts/system.txt" "$SELF_DIR/../prompts/system.txt"; do
+find_prompt() { # $1 = prompt name (default: system)
+  local p n="${1:-system}"
+  for p in "$TERHM_HOME/prompts/$n.txt" "$SELF_DIR/../prompts/$n.txt"; do
     if [ -r "$p" ]; then printf '%s' "$p"; return 0; fi
   done
   return 1
@@ -310,6 +322,52 @@ tools_context() {
   [ "${#have[@]}" -gt 0 ] && printf 'installed tools: %s\n' "${have[*]}"
 }
 
+# Linux system: how services, packages, network and firewall are managed here, and
+# what is broken right now (failed units, full disks), so requests like "open port
+# 8080" or "why does nginx not start" get commands that fit this machine. Names and
+# states only; quick commands, no root needed.
+system_context() {
+  local info=() t pm=() net="" fw=() failed n mounts
+  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    info+=("init systemd")
+    failed=$(timeout 2 systemctl --failed --plain --no-legend --no-pager 2>/dev/null \
+      | awk '{print $1}' | grep -v '^●' | _words 6)
+    n=$(timeout 2 systemctl --user --failed --plain --no-legend --no-pager 2>/dev/null | awk '{print $1}' | _words 4)
+    [ -n "$failed" ] && info+=("failed system units: $failed")
+    [ -n "$n" ] && info+=("failed user units: $n")
+  elif [ -d /run/openrc ]; then info+=("init openrc")
+  elif [ -d /etc/runit ] || [ -d /run/runit ]; then info+=("init runit")
+  elif [ "$(cat /proc/1/comm 2>/dev/null)" != systemd ]; then info+=("no systemd (init: $(cat /proc/1/comm 2>/dev/null || echo unknown))")
+  fi
+  for t in apt dnf yum pacman zypper apk xbps-install emerge nix-env brew snap flatpak; do
+    command -v "$t" >/dev/null 2>&1 && pm+=("$t")
+  done
+  [ "${#pm[@]}" -gt 0 ] && info+=("package managers: ${pm[*]}")
+  if command -v nmcli >/dev/null 2>&1 && [ "$(timeout 2 systemctl is-active NetworkManager 2>/dev/null)" = active ]; then
+    net="NetworkManager (nmcli)"
+  elif [ -n "$(find /etc/netplan -maxdepth 1 -name '*.yaml' -print -quit 2>/dev/null)" ]; then
+    net="netplan"
+  elif [ "$(timeout 2 systemctl is-active systemd-networkd 2>/dev/null)" = active ]; then
+    net="systemd-networkd"
+  elif [ -f /etc/network/interfaces ]; then net="ifupdown (/etc/network/interfaces)"
+  fi
+  [ -n "$net" ] && info+=("network: $net")
+  for t in ufw firewall-cmd nft iptables; do command -v "$t" >/dev/null 2>&1 && fw+=("$t"); done
+  [ "${#fw[@]}" -gt 0 ] && info+=("firewall tools: ${fw[*]}")
+  if [ "$(id -u)" != 0 ]; then
+    if id -nG 2>/dev/null | tr ' ' '\n' | grep -qxE 'sudo|wheel|admin'; then info+=("user can sudo")
+    elif ! command -v sudo >/dev/null 2>&1; then info+=("no sudo installed")
+    else info+=("user not in sudo/wheel group")
+    fi
+  fi
+  # file systems at 90% or more (real disks only)
+  mounts=$(timeout 2 df -P -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null \
+    | awk 'NR > 1 { u = $5; sub(/%/, "", u); if (u + 0 >= 90) printf "%s%s %s%%", (c++ ? ", " : ""), $6, u }')
+  [ -n "$mounts" ] && info+=("almost full: $mounts")
+  [ "${#info[@]}" -gt 0 ] || return 0
+  t=$(printf '%s; ' "${info[@]}"); printf 'system: %s\n' "${t%; }"
+}
+
 git_context() {
   local branch n up
   branch=$(git symbolic-ref --short -q HEAD 2>/dev/null || true)
@@ -325,6 +383,7 @@ build_context() {
   if command -v git >/dev/null 2>&1; then git_context; fi
   if [ "$TERHM_PROJECT_CONTEXT" = 1 ]; then project_context; fi
   session_context
+  if [ "$TERHM_SYSTEM_CONTEXT" = 1 ]; then system_context; fi
   if [ "$TERHM_TOOLS_CONTEXT" = 1 ]; then tools_context; fi
   if [ -n "${TERHM_LAST_STATUS:-}" ] && [ "$TERHM_LAST_STATUS" != "0" ]; then
     printf 'last exit code: %s\n' "$TERHM_LAST_STATUS"
@@ -360,6 +419,15 @@ clean_output() {
   s="${s#"${s%%[![:space:]]*}"}"
   case "$s" in '$ '*) s="${s#\$ }" ;; esac
   printf '%s' "$s"
+}
+
+# Cleans an explanation: no <think> block, no blank lines at the start or the end,
+# at most 40 lines.
+clean_text() {
+  local s="$1"
+  s="${s//$'\r'/}"
+  if [[ $s == *"</think>"* ]]; then s="${s##*</think>}"; fi
+  printf '%s\n' "$s" | sed -e '/./,$!d' | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' | head -n 40
 }
 
 # Checks the command WITHOUT running it: syntax (with the user's shell "-n") and
@@ -488,12 +556,15 @@ call_gemini() {
 }
 
 # Offline model (llama-server). $1 = messages with the system prompt, $2 = temperature.
+# TERHM_KIND=explain: several lines of text instead of one command.
 call_offline() {
-  local msgs="$1" temp="$2" payload resp
-  payload=$(jq -nc --argjson m "$msgs" --argjson n "$TERHM_N_PREDICT" --argjson t "$temp" \
+  local msgs="$1" temp="$2" payload resp n="$TERHM_N_PREDICT" stop='["\n"]'
+  if [ "${TERHM_KIND:-command}" = explain ]; then n="$TERHM_EXPLAIN_TOKENS"; stop='[]'; fi
+  payload=$(jq -nc --argjson m "$msgs" --argjson n "$n" --argjson t "$temp" \
     --argjson rp "$TERHM_REPEAT_PENALTY" --argjson tk "$TERHM_TOP_K" --argjson tp "$TERHM_TOP_P" \
+    --argjson stop "$stop" \
     '{messages:$m, max_tokens:$n, temperature:$t, repeat_penalty:$rp, repeat_last_n:64,
-      top_k:$tk, top_p:$tp, cache_prompt:true, stop:["\n"]}') || { echo "payload error"; return 1; }
+      top_k:$tk, top_p:$tp, cache_prompt:true, stop:$stop}') || { echo "payload error"; return 1; }
   if ! resp=$(printf '%s' "$payload" | curl -sS --max-time "$TERHM_TIMEOUT" -H 'Content-Type: application/json' \
       --data-binary @- "$BASE_URL/v1/chat/completions" 2>&1); then
     echo "offline model not responding at $BASE_URL (run: terhm doctor)"
@@ -530,7 +601,7 @@ complete() {
 # asks Gemini or the offline model there (the API key never leaves your machine).
 complete_via_ssh() {
   local body resp
-  body="{\"messages\":$1,\"temperature\":$2,\"effort\":\"$3\"}"
+  body="{\"messages\":$1,\"temperature\":$2,\"effort\":\"$3\",\"kind\":\"${TERHM_KIND:-command}\"}"
   if ! resp=$(printf '%s' "$body" | curl -sS --max-time $(( TERHM_GEMINI_TIMEOUT + TERHM_TIMEOUT + 5 )) \
       -H 'Content-Type: application/json' --data-binary @- -w '\n%{http_code}' \
       "http://$TERHM_HOST:$TERHM_PORT/terhm" 2>/dev/null); then
@@ -558,7 +629,7 @@ generate() {
   if [[ $resp == *$'\n'* ]]; then resp="${resp#*$'\n'}"; else resp=""; fi
   # fell back to the offline model: say why once the answer is there
   case "$mode" in "offline: "?*) err "offline model used (${mode#offline: })" ;; esac
-  clean_output "$resp"
+  if [ "${TERHM_KIND:-command}" = explain ]; then clean_text "$resp"; else clean_output "$resp"; fi
 }
 
 # Generate and check: if the command fails the checks, send the problems back to the
@@ -578,12 +649,46 @@ propose() { # messages, temperature, effort
   printf '%s\n' "$out"
 }
 
+# --- piped output (logs, errors) -------------------------------------------
+# "journalctl -u nginx -b | terhm ask 'why does it not start'": the last lines of what
+# is piped in go with the request. Only a pipe or a file is read (never a terminal or
+# /dev/null), colors are removed and things that look like secrets are redacted.
+stdin_piped() { [ -p /dev/stdin ] || [ -f /dev/stdin ]; }
+
+redact() {
+  sed -E \
+    -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' \
+    -e 's/(pass(word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth)(["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?)[^"'"'"'[:space:],;&]+/\1\3[redacted]/Ig' \
+    -e 's/(Authorization:[[:space:]]*(Bearer|Basic|token)?[[:space:]]*)[^[:space:]]+/\1[redacted]/Ig' \
+    -e 's/(Bearer[[:space:]]+)[A-Za-z0-9._~+\/=-]{8,}/\1[redacted]/g' \
+    -e 's/AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}/[redacted]/g' \
+    -e 's#(://[^/:@[:space:]]+:)[^@/[:space:]]+@#\1[redacted]@#g' \
+    -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\
+[private key redacted]'
+}
+
+# Last TERHM_INPUT_LINES lines of stdin, at most TERHM_INPUT_CHARS characters, redacted.
+read_input() {
+  local s
+  s=$(tail -n "$TERHM_INPUT_LINES" | tr -d '\000' | redact)
+  [ "${#s}" -gt "$TERHM_INPUT_CHARS" ] && s="…${s: -$TERHM_INPUT_CHARS}"
+  printf '%s' "$s"
+}
+
+# Request + piped output as one user message.
+with_input() { # $1 = request, $2 = output
+  if [ -z "${2//[[:space:]]/}" ]; then printf '%s' "$1"; return; fi
+  printf '%s\n\nOutput I got (last lines, secrets redacted):\n```\n%s\n```' "$1" "$2"
+}
+
 cmd_ask() {
-  local req="$*" msgs temp="$TERHM_TEMPERATURE"
-  if [ -z "$req" ] && [ ! -t 0 ]; then req=$(cat); fi
+  local req="$*" msgs temp="$TERHM_TEMPERATURE" input=""
+  if [ -z "$req" ] && stdin_piped; then req=$(cat)
+  elif stdin_piped; then input=$(read_input)
+  fi
   if [ -z "${req//[[:space:]]/}" ]; then err "empty request"; return 2; fi
   PROMPT_FILE=$(find_prompt) || { err "prompts/system.txt not found (TERHM_HOME=$TERHM_HOME)"; return 2; }
-  msgs=$(add_msg '[]' user "$req")
+  msgs=$(add_msg '[]' user "$(with_input "$req" "$input")")
   if [ "${TERHM_ALT:-0}" = "1" ]; then
     temp="0.7"
     # alternative: explicitly ask for a command different from the one already proposed
@@ -635,6 +740,27 @@ cmd_fix() {
   printf '%s\n' "$out"
 }
 
+# Explains a command, or diagnoses piped output (errors, logs), in a few lines of text.
+#   terhm explain "command"                    what it does, and the risks
+#   cmd 2>&1 | terhm explain ["question"]      what went wrong, and what to run next
+cmd_explain() {
+  local q="$*" input="" msg out
+  if stdin_piped; then input=$(read_input); fi
+  if [ -z "${q//[[:space:]]/}" ] && [ -z "${input//[[:space:]]/}" ]; then
+    err 'nothing to explain: terhm explain "command", or: command 2>&1 | terhm explain'; return 2
+  fi
+  PROMPT_FILE=$(find_prompt explain) || { err "prompts/explain.txt not found (TERHM_HOME=$TERHM_HOME)"; return 2; }
+  if [ -n "${input//[[:space:]]/}" ]; then
+    msg=$(with_input "Diagnose this output${q:+. My question: $q}" "$input")
+  else
+    msg="Explain this command: $q"
+  fi
+  out=$(TERHM_KIND=explain TERHM_PROGRESS_MSG="${TERHM_PROGRESS_MSG:-explaining…}" \
+        generate "$(add_msg '[]' user "$msg")" "$TERHM_TEMPERATURE" low) || return $?
+  if [ -z "${out//[[:space:]]/}" ]; then err "the model produced no explanation"; return 1; fi
+  printf '%s\n' "$out"
+}
+
 # Internal, used by the "terhm ssh" proxy: reads {messages, temperature, effort} on stdin
 # and prints the answer of the local backends (first line: online / offline: why).
 cmd_complete() {
@@ -644,6 +770,7 @@ cmd_complete() {
     || { err "bad request"; return 2; }
   temp=$(printf '%s' "$body" | jq -r '.temperature // 0 | tonumber')
   effort=$(printf '%s' "$body" | jq -r '.effort // "minimal" | if test("^[a-z]+$") then . else "minimal" end')
+  TERHM_KIND=$(printf '%s' "$body" | jq -r 'if .kind == "explain" then "explain" else "command" end')
   TERHM_PROGRESS=0 complete "$msgs" "$temp" "$effort"
 }
 
@@ -651,7 +778,10 @@ cmd_complete() {
 cmd_context() { build_context; }
 
 cmd_danger() {
-  printf '%s' "$1" | grep -Eq -- "$TERHM_DANGEROUS"
+  printf '%s' "$1" | grep -Eq -- "$TERHM_DANGEROUS" && return 0
+  # usermod -G without -a replaces all the user's groups (sudo/wheel included)
+  printf '%s' "$1" | grep -Eq -- '(^|[;&|[:space:]])usermod[[:space:]]([^;&|]*[[:space:]])?(-[A-Za-z]*G|--groups)' \
+    && ! printf '%s' "$1" | grep -Eq -- 'usermod[[:space:]]([^;&|]*[[:space:]])?(-[A-Za-z]*a|--append)'
 }
 
 offline_up() { curl -fsS --max-time 3 "$BASE_URL/health" >/dev/null 2>&1; }
@@ -852,7 +982,7 @@ SSH_ARG_OPTS="BbcDEeFIiJLlmOoPpQRSWw"
 
 cmd_ssh() {
   local -a opts=() rest
-  local a i ch passthru=0 host prompt shdir tmp id rport bundle script
+  local a i ch passthru=0 host prompt p shdir tmp id rport bundle script
   local orig=("$@")
   while [ $# -gt 0 ]; do
     a="$1"
@@ -901,6 +1031,7 @@ cmd_ssh() {
   mkdir -p "$tmp/bin" "$tmp/prompts" "$tmp/shell"
   cp "$SELF" "$tmp/bin/terhm"; chmod 755 "$tmp/bin/terhm"
   cp "$prompt" "$tmp/prompts/system.txt"
+  if p=$(find_prompt explain); then cp "$p" "$tmp/prompts/explain.txt"; fi
   cp "$shdir"/terhm.bash "$shdir"/terhm.zsh "$shdir"/terhm.fish "$tmp/shell/"
   # local settings (sampling, dangerous regex...) without any API key, then the tunnel
   { [ -f "$CONFIG_FILE" ] && grep -v -e '# terhm ssh$' -e 'GEMINI_API_KEY' -e 'TERHM_GEMINI_KEY' "$CONFIG_FILE"
@@ -931,6 +1062,11 @@ terhm $TERHM_VERSION
   terhm ask "request"       print the proposed command (never runs it)
   terhm fix [--status N] [--request "request"] -- "command"
                             propose a fix for a failed command
+  terhm explain "command"   explain what a command does, and its risks
+  CMD 2>&1 | terhm explain ["question"]
+                            diagnose piped errors or logs and suggest what to run next
+  CMD 2>&1 | terhm ask "request"
+                            propose a command, using the piped output too
   terhm danger "command"    exit 0 if the command looks dangerous
   terhm context             print the context sent to the model from this directory
   terhm status              exit 0 if a model can answer (Gemini or the offline model)
@@ -945,6 +1081,7 @@ USAGE
 case "${1:-help}" in
   ask) shift; cmd_ask "$@" ;;
   fix) shift; cmd_fix "$@" ;;
+  explain) shift; cmd_explain "$@" ;;
   danger) shift; if [ "${1:-}" = "--" ]; then shift; fi; cmd_danger "${1:-}" ;;
   context) cmd_context ;;
   status) cmd_status ;;

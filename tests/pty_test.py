@@ -63,6 +63,11 @@ def run(name, argv):
     res["autofix_run"] = step("\r", 2)
     step("danger")
     res["danger"] = step("\x07", 4)
+    clear()
+    # Alt+E (Alt+G in fish): explanation printed, the line stays and still runs
+    step("echo explained")
+    res["explain"] = step("\x1bg" if name == "fish" else "\x1be", 4)
+    res["explain_run"] = step("\r", 2)
     os.write(fd, b"\x03"); os.write(fd, b"exit\r"); read_for(fd, 0.5)
     checks = [
         ("Ctrl+G inserts the command", "-size +100M -exec ls -lh {} +" in res["suggest"]),
@@ -70,6 +75,8 @@ def run(name, argv):
         ("automatic retry after an error", "echo fixed" in res["autofix"]),
         ("the fix runs with Enter", re.search(r"[\r\n]fixed\r?\n", res["autofix_run"]) is not None),
         ("dangerous command warning", "rm -rf build/" in res["danger"] and "dangerous" in res["danger"]),
+        ("Alt+E explains the command on the line", "Lists files." in res["explain"] and "Safe." in res["explain"]),
+        ("the explained line is kept and runs", re.search(r"[\r\n]explained\r?\n", res["explain_run"]) is not None),
         ("the proposed command runs correctly", "not found" not in res["exec"] and "terhm_ls_ok" in res["exec"]),
     ]
     if name == "bash":

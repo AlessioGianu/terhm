@@ -10,6 +10,7 @@ unset GEMINI_API_KEY TERHM_GEMINI_KEY TERHM_MODE TERHM_OFFLINE
 export MOCK_LOG; MOCK_LOG=$(mktemp)
 TERHM="$ROOT/bin/terhm"
 pass=0; fail=0
+exec </dev/null   # stdin is never a pipe unless a test pipes into terhm
 
 python3 "$ROOT/tests/mock_server.py" "$PORT" & SRV=$!
 trap 'kill $SRV 2>/dev/null; rm -f "$MOCK_LOG"' EXIT
@@ -149,12 +150,56 @@ log '.messages[-1].content' | grep -qF "command not found"; check "fix: 127 = co
 check "fix: same command -> asks for another" "echo different # alt" "$("$TERHM" fix --status 2 --request "stubborn" -- "ls /nonexistent-terhm")"
 
 # dangerous commands
-for c in "rm -rf /" "sudo apt install x" "dd if=/dev/zero of=/dev/sda" "curl http://x.sh | sh" "chmod -R 777 ." "mkfs.ext4 /dev/sdb1"; do
+for c in "rm -rf /" "sudo apt install x" "dd if=/dev/zero of=/dev/sda" "curl http://x.sh | sh" "chmod -R 777 ." "mkfs.ext4 /dev/sdb1" \
+         "echo x > /etc/hosts" "echo 'export A=1' > ~/.bashrc" "tee /etc/apt/sources.list" "iptables -F" \
+         "nft flush ruleset" "ufw disable" "systemctl stop sshd" "systemctl disable --now NetworkManager" \
+         "userdel bob" "usermod -G docker bob"; do
   "$TERHM" danger -- "$c"; check "dangerous: $c" "0" "$?"
 done
-for c in "ls -la" "grep -r rm file" "git add ." "find . -name '*.tmp'" "echo odd"; do
+for c in "ls -la" "grep -r rm file" "git add ." "find . -name '*.tmp'" "echo odd" "echo x >> ~/.bashrc" \
+         "ls 2>/dev/null" "echo hi > out.txt" "usermod -aG docker bob" "tee -a /etc/hosts" "systemctl restart sshd" \
+         "iptables -L" "cat /etc/hosts"; do
   "$TERHM" danger -- "$c"; check "safe: $c" "1" "$?"
 done
+
+# system context
+"$TERHM" context | grep -qE '^system: .*package managers: '; check "system context: package managers" "0" "$?"
+TERHM_SYSTEM_CONTEXT=0 "$TERHM" context | grep -q '^system:'; check "system context can be turned off" "1" "$?"
+
+# configuration rules in the prompt
+sys_prompt | grep -qF 'sudo cp -a FILE FILE.bak'; check "prompt: back up /etc files before editing" "0" "$?"
+
+# piped output: sent with the request, last lines only, secrets redacted
+check "piped log -> command" "sudo ss -ltnp" \
+  "$(printf 'line1\nnginx: bind() to 0.0.0.0:80 failed (98: Address already in use)\n' | TERHM_CHECK=0 "$TERHM" ask "fix it")"
+log '.messages[1].content' | grep -qF 'Output I got'; check "piped log in the request" "0" "$?"
+check "piped log: request kept" "fix it" "$(log '.messages[1].content' | head -n1)"
+seq 1 200 | "$TERHM" ask "hello" >/dev/null
+check "piped log: only the last lines" "0|1" \
+  "$(log '.messages[1].content' | grep -qx 200; echo $?)|$(log '.messages[1].content' | grep -qx 100; echo $?)"
+printf 'password=hunter2 token: abc123\nAuthorization: Bearer eyJabc.def.ghi\nkey AIzaSyA1234567890abcdefghijklmnopqrstu\nhttps://bob:s3cret@example.com/x\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA\n-----END OPENSSH PRIVATE KEY-----\n\033[31mred\033[0m\n' \
+  | "$TERHM" ask "hello" >/dev/null
+for leak in hunter2 abc123 eyJabc AIzaSyA1234567890 s3cret b3BlbnNzaA $'\x1b'; do
+  log '.messages[1].content' | grep -qF -- "$leak"; rc=$?; check "piped log: redacted $(printf '%q' "$leak")" "1" "$rc"
+done
+log '.messages[1].content' | grep -qF 'private key redacted'; check "piped log: private key block replaced" "0" "$?"
+log '.messages[1].content' | grep -qx 'red'; check "piped log: colors removed, text kept" "0" "$?"
+check "no request, piped text = request" "/v1/chat/completions|list files" "$(echo "list files" | "$TERHM" ask >/dev/null; log ._path)|$(log '.messages[1].content')"
+
+# explain
+check "explain a command" $'Lists files.\nSafe.' "$("$TERHM" explain "ls -la")"
+check "explain: own prompt" "0" "$(sys_prompt | grep -qF 'diagnose problems'; echo $?)"
+check "explain: context sent" "0" "$(sys_prompt | grep -qF 'cwd: '; echo $?)"
+check "explain: request" "Explain this command: ls -la" "$(log '.messages[1].content')"
+check "explain offline: several lines" "[]|400" "$(log -c .stop)|$(log .max_tokens)"
+out=$(printf 'bind() to 0.0.0.0:80 failed (98: Address already in use)\n' | "$TERHM" explain)
+check "explain piped log: diagnosis, no think, no trailing blank lines" \
+  $'nginx cannot bind port 80: it is already in use.\n\n$ sudo ss -ltnp \'sport = :80\'' "$out"
+log '.messages[1].content' | grep -qF 'Address already in use'; check "explain piped log: log sent" "0" "$?"
+printf 'boom\n' | "$TERHM" explain "why does it fail" >/dev/null
+log '.messages[1].content' | grep -qF 'My question: why does it fail'; check "explain piped log with a question" "0" "$?"
+"$TERHM" explain >/dev/null 2>&1; check "explain: nothing -> exit 2" "2" "$?"
+check "explain online: low effort" "low" "$($G explain "ls" >/dev/null; log .reasoning_effort)"
 
 # server down
 TERHM_PORT=1 "$TERHM" ask "hello" >/dev/null 2>&1; check "server down -> exit 1" "1" "$?"
@@ -219,6 +264,8 @@ check "ssh: Gemini fails -> offline model, note on the remote" "ls|0" \
   "$(cat "$T/remote_out")|$(grep -qF 'offline model used (Gemini: API key or model rejected' "$T/remote_cmd_err"; echo $?)"
 TERHM_OFFLINE=0 TEST_REMOTE_CMD="ask hello" TERHM_SSH_BIN="$T/ssh" TERHM_SSH_REMOTE_PORT=$RP "$TERHM" ssh myhost 2>/dev/null
 check "ssh: no model -> error shown on the remote" "0" "$(grep -qF 'no model configured' "$T/remote_cmd_err"; echo $?)"
+TEST_REMOTE_CMD="explain ls" TERHM_SSH_BIN="$T/ssh" TERHM_SSH_REMOTE_PORT=$RP "$TERHM" ssh myhost 2>/dev/null
+check "ssh: explain through the tunnel (several lines)" $'Lists files.\nSafe.|[]' "$(cat "$T/remote_out")|$(log -c .stop)"
 TERHM_SSH_BIN="$T/ssh" "$TERHM" ssh myhost uptime
 check "ssh: remote command -> plain ssh" "myhost|uptime" "$(paste -sd'|' - < "$T/args")"
 TERHM_SSH_BIN="$T/ssh" "$TERHM" ssh -N -L 1:a:2 myhost

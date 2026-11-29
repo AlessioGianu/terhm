@@ -10,6 +10,11 @@ LOG = os.environ.get("MOCK_LOG", "/tmp/terhm_mock.log")
 def answer(body):
     users = [m["content"] for m in body["messages"] if m["role"] == "user"]
     req, last = users[0].lower(), users[-1].lower()
+    if "understand commands and diagnose" in body["messages"][0]["content"]:
+        if "diagnose this output" in req:
+            return "<think>x</think>\n\nnginx cannot bind port 80: it is already in use.\n\n$ sudo ss -ltnp 'sport = :80'\n\n"
+        return "Lists files.\nSafe."
+    if "output i got" in req and "address already in use" in req: return "sudo ss -ltnp"
     if "same command that failed" in last: return "echo different"
     if "i ran it" in last or last.startswith("fix this command"):
         return "ls /nonexistent-terhm" if "stubborn" in req else "echo fixed"
