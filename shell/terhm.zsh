@@ -1,9 +1,8 @@
 # terhm - plugin zsh. Default hotkeys: Ctrl+G (request -> command),
-# Alt+E (explain the command on the line), Ctrl+Alt+G (multi-step plan).
+# Alt+E (explain the command on the line). A bigger task gets a step-by-step plan.
 [[ -o interactive ]] || return 0
 : "${TERHM_KEY:=^G}"
 : "${TERHM_EXPLAIN_KEY:=^[e}"  # Alt+E
-: "${TERHM_PLAN_KEY:=^[^G}"     # Ctrl+Alt+G
 : "${TERHM_AUTOFIX:=1}"        # if the proposed command fails, propose a fix right away
 : "${TERHM_AUTOFIX_MAX:=3}"    # max automatic fixes in a row
 typeset -g _terhm_orig="" _terhm_out="" _terhm_hn=""
@@ -62,14 +61,13 @@ fi
 
 terhm-suggest() {
   local req="$BUFFER" alt=0 out rc msg hist="" st=0 errf last="" fix=0
-  # "plan: ..." + Ctrl+G = multi-step plan, like Ctrl+Alt+G
-  if [[ $req =~ '^[[:space:]]*plan:[[:space:]]*(.*)$' ]]; then
-    BUFFER=$match[1]; zle terhm-plan; return 0
-  fi
   if [[ -n $_terhm_out && $BUFFER == "$_terhm_out" ]]; then
     req="$_terhm_orig"; alt=1                         # second Ctrl+G: alternative
   elif [[ -z ${BUFFER//[[:space:]]/} ]]; then
-    if (( TERHM_LAST_STATUS != 0 )); then
+    if (( ${#_terhm_plan} )); then                    # a plan is going: show it, continue it
+      zle -I; _terhm_plan_show; _terhm_plan_load
+      BUFFER="$_terhm_out"; CURSOR=${#BUFFER}; return 0
+    elif (( TERHM_LAST_STATUS != 0 )); then
       # history and exit code only when fixing a failed command: otherwise the small
       # model tends to copy recent commands instead of reading the request
       fix=1; last=$(fc -ln -1 2>/dev/null); hist=$(_terhm_hist); st=$TERHM_LAST_STATUS
@@ -85,14 +83,17 @@ terhm-suggest() {
           command terhm fix --status "$st" --request "$req" -- "$last" 2>"$errf")
   else
     out=$(TERHM_SHELL=zsh TERHM_KNOWN="$(_terhm_known)" TERHM_ALT=$alt TERHM_PREV="$_terhm_out" \
-          command terhm ask "$req" 2>"$errf")
+          TERHM_ALLOW_PLAN=1 command terhm ask "$req" 2>"$errf")
   fi
   rc=$?
   msg=$(<"$errf"); rm -f "$errf"
   if (( rc != 0 )) || [[ -z $out ]]; then
     zle -M "${msg:-terhm: no response}"; return 0
   fi
-  (( alt || fix )) || _terhm_orig="$req"
+  if [[ $out == "#terhm-plan"$'\n'* ]]; then              # the task needs several steps
+    _terhm_plan_start "$req" "${out#*$'\n'}" "$msg"; return 0
+  fi
+  (( alt || fix )) || { _terhm_orig="$req"; _terhm_plan=(); }  # a new request ends a plan
   _terhm_out="$out"; _terhm_tries=0
   BUFFER="$out"; CURSOR=${#BUFFER}
   if command terhm danger -- "$out"; then
@@ -121,11 +122,12 @@ zle -N terhm-explain
 bindkey -M emacs "$TERHM_EXPLAIN_KEY" terhm-explain
 bindkey -M viins "$TERHM_EXPLAIN_KEY" terhm-explain
 
-# --- multi-step plans (Ctrl+Alt+G) -------------------------------------------
-# Ctrl+Alt+G on a request: the model writes a plan, its steps are shown and the first
-# one is put on the line. Each step runs only when you press Enter; when it succeeds
-# the next one appears on the line, when it fails a fix appears (as for Ctrl+G).
-# Ctrl+Alt+G on the step = skip it; on an empty line = show the plan and continue it.
+# --- multi-step plans -------------------------------------------------------
+# When Ctrl+G gets a plan (the model decided the task needs several commands), its
+# steps are shown and the first one is put on the line. Each step runs only when you
+# press Enter; when it succeeds the next one appears on the line, when it fails a fix
+# appears. Running something else pauses the plan: Ctrl+G on an empty line continues
+# it; a new request ends it.
 
 _terhm_plan_show() {
   local i n=${#_terhm_plan} st mark
@@ -162,37 +164,14 @@ _terhm_plan_next() {
 _terhm_plan_pause() {
   (( ${#_terhm_plan} && ! _terhm_plan_paused )) || return 0
   _terhm_plan_paused=1
-  print -u2 -- "\e[2mterhm: plan paused at step $((_terhm_plan_i + 1))/${#_terhm_plan} (Ctrl+Alt+G on an empty line continues it)\e[0m"
+  print -u2 -- "\e[2mterhm: plan paused at step $((_terhm_plan_i + 1))/${#_terhm_plan} (Ctrl+G on an empty line continues it)\e[0m"
 }
 
-terhm-plan() {
-  local req="$BUFFER" out rc msg errf
-  if [[ -z ${req//[[:space:]]/} ]]; then
-    if (( ${#_terhm_plan} )); then                  # show the plan and continue it
-      zle -I; _terhm_plan_show; _terhm_plan_load
-      BUFFER="$_terhm_out"; CURSOR=${#BUFFER}
-    else
-      zle -M 'terhm: type a task (e.g. "set up nginx with a firewall rule"), then Ctrl+Alt+G for a step-by-step plan'
-    fi
-    return 0
-  fi
-  if (( ${#_terhm_plan} )) && [[ $req == "$_terhm_out" ]]; then   # skip this step
-    zle -I; print -u2 -- "\e[2mterhm: step $((_terhm_plan_i + 1)) skipped\e[0m"
-    if _terhm_plan_next; then BUFFER="$_terhm_out"; else BUFFER=""; fi
-    CURSOR=${#BUFFER}; return 0
-  fi
-  errf=$(mktemp "${TMPDIR:-/tmp}/terhm.XXXXXX")
-  zle -R "terhm: planning… [$(command terhm mode 2>/dev/null)]"
-  out=$(TERHM_SHELL=zsh TERHM_KNOWN="$(_terhm_known)" command terhm plan --steps "$req" 2>"$errf")
-  rc=$?
-  msg=$(<"$errf"); rm -f "$errf"
-  if (( rc != 0 )) || [[ -z $out ]]; then
-    zle -M "${msg:-terhm: no response}"; return 0
-  fi
-  _terhm_plan=("${(@f)out}")
-  _terhm_plan_req="$req"; _terhm_plan_i=0
+_terhm_plan_start() { # widget helper: $1 = request, $2 = steps, $3 = note to show
+  _terhm_plan=("${(@f)2}")
+  _terhm_plan_req="$1"; _terhm_plan_i=0
   zle -I
-  [[ -n $msg ]] && print -u2 -- "\e[2m$msg\e[0m"
+  [[ -n $3 ]] && print -u2 -- "\e[2m$3\e[0m"
   _terhm_plan_show
   _terhm_plan_load
   BUFFER="$_terhm_out"; CURSOR=${#BUFFER}
@@ -200,6 +179,3 @@ terhm-plan() {
     zle -M "⚠ terhm: potentially dangerous command, check it before pressing Enter"
   fi
 }
-zle -N terhm-plan
-bindkey -M emacs "$TERHM_PLAN_KEY" terhm-plan
-bindkey -M viins "$TERHM_PLAN_KEY" terhm-plan

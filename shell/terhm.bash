@@ -1,11 +1,10 @@
 # terhm - plugin bash (readline). Default hotkeys: Ctrl+G (request -> command),
-# Alt+E (explain the command on the line), Ctrl+Alt+G (multi-step plan).
+# Alt+E (explain the command on the line). A bigger task gets a step-by-step plan.
 # Note: inside functions called from "bind -x" do NOT use $(<file): in bash 5.2 it
 # corrupts the parser buffer and the next line is executed incorrectly.
 [[ $- == *i* ]] || return 0
 : "${TERHM_KEY:=\\C-g}"
 : "${TERHM_EXPLAIN_KEY:=\\ee}"  # Alt+E
-: "${TERHM_PLAN_KEY:=\\e\\C-g}" # Ctrl+Alt+G
 : "${TERHM_AUTOFIX:=1}"        # if the proposed command fails, propose a fix right away
 : "${TERHM_AUTOFIX_MAX:=3}"    # max automatic fixes in a row
 _terhm_orig=""; _terhm_out=""; _terhm_fix=""; _terhm_tries=0; _terhm_hn=""; TERHM_LAST_STATUS=0
@@ -167,15 +166,15 @@ _terhm_inject() {
 
 _terhm_suggest() {
   local req="$READLINE_LINE" alt=0 out rc msg hist="" st=0 errf hint="" last="" fix=0
-  # "plan: ..." + Ctrl+G = multi-step plan, like Ctrl+Alt+G
-  if [[ $req =~ ^[[:space:]]*plan:[[:space:]]*(.*)$ ]]; then
-    READLINE_LINE=${BASH_REMATCH[1]}; _terhm_plan_key; return 0
-  fi
   # No new request on the line (empty, or the command just proposed): ask for the
   # request. Empty Enter = alternative / fix for the failed command.
   if [[ -z "${READLINE_LINE//[[:space:]]/}" || ( -n $_terhm_out && $READLINE_LINE == "$_terhm_out" ) ]]; then
     if [[ -n $_terhm_fix && -z "${READLINE_LINE//[[:space:]]/}" ]]; then
       _terhm_set "$_terhm_fix"; _terhm_fix=""; return 0  # automatic fix not inserted yet
+    fi
+    if [[ -z "${READLINE_LINE//[[:space:]]/}" ]] && (( ${#_terhm_plan[@]} )); then
+      printf '\r\e[K' >&2                               # a plan is going: show it, continue it
+      _terhm_plan_show; _terhm_plan_load; _terhm_set "$_terhm_out"; return 0
     fi
     if [[ -n $_terhm_out && $READLINE_LINE == "$_terhm_out" ]]; then
       hint="empty Enter = alternative"
@@ -208,7 +207,7 @@ _terhm_suggest() {
           command terhm fix --status "$st" --request "$req" -- "$last" 2>"$errf")
   else
     out=$(TERHM_SHELL=bash TERHM_KNOWN="$(_terhm_known)" TERHM_ALT=$alt TERHM_PREV="$_terhm_out" TERHM_PROGRESS=1 \
-          command terhm ask "$req" 2>"$errf")
+          TERHM_ALLOW_PLAN=1 command terhm ask "$req" 2>"$errf")
   fi
   rc=$?
   msg=""; IFS= read -r -d '' msg <"$errf"; rm -f "$errf"; msg="${msg%$'\n'}"
@@ -217,7 +216,10 @@ _terhm_suggest() {
     printf '%s\n' "${msg:-terhm: no response}" >&2; return 0
   fi
   [[ -n $msg ]] && printf '\e[2m%s\e[0m\n' "$msg" >&2   # e.g. Gemini not reachable, offline model used
-  (( alt || fix )) || _terhm_orig="$req"
+  if [[ $out == "#terhm-plan"$'\n'* ]]; then              # the task needs several steps
+    _terhm_plan_start "$req" "${out#*$'\n'}"; return 0
+  fi
+  (( alt || fix )) || { _terhm_orig="$req"; _terhm_plan=(); }  # a new request ends a plan
   _terhm_out="$out"; _terhm_tries=0
   _terhm_set "$out"
 }
@@ -237,11 +239,12 @@ _terhm_explain() {
 }
 bind -x "\"$TERHM_EXPLAIN_KEY\": _terhm_explain"
 
-# --- multi-step plans (Ctrl+Alt+G) -------------------------------------------
-# Ctrl+Alt+G on a request: the model writes a plan, its steps are shown and the first
-# one is put on the line. Each step runs only when you press Enter; when it succeeds
-# the next one appears on the line, when it fails a fix appears (as for Ctrl+G).
-# Ctrl+Alt+G on the step = skip it; on an empty line = show the plan and continue it.
+# --- multi-step plans -------------------------------------------------------
+# When Ctrl+G gets a plan (the model decided the task needs several commands), its
+# steps are shown and the first one is put on the line. Each step runs only when you
+# press Enter; when it succeeds the next one appears on the line, when it fails a fix
+# appears. Running something else pauses the plan: Ctrl+G on an empty line continues
+# it; a new request ends it.
 
 _terhm_plan_show() {
   local i n=${#_terhm_plan[@]} st mark
@@ -278,42 +281,14 @@ _terhm_plan_next() {
 _terhm_plan_pause() {
   (( ${#_terhm_plan[@]} )) && (( ! _terhm_plan_paused )) || return 0
   _terhm_plan_paused=1
-  printf '\e[2mterhm: plan paused at step %d/%d (Ctrl+Alt+G on an empty line continues it)\e[0m\n' \
+  printf '\e[2mterhm: plan paused at step %d/%d (Ctrl+G on an empty line continues it)\e[0m\n' \
     $((_terhm_plan_i + 1)) "${#_terhm_plan[@]}" >&2
 }
 
-_terhm_plan_key() {
-  local req="$READLINE_LINE" out rc msg errf
-  printf '\r\e[K' >&2
-  if [[ -z ${req//[[:space:]]/} ]]; then
-    if (( ${#_terhm_plan[@]} )); then                  # show the plan and continue it
-      _terhm_plan_show; _terhm_plan_load; _terhm_set "$_terhm_out"
-    else
-      printf '\e[2mterhm: type a task (e.g. "set up nginx with a firewall rule"), then Ctrl+Alt+G for a step-by-step plan\e[0m\n' >&2
-    fi
-    return 0
-  fi
-  if (( ${#_terhm_plan[@]} )) && [[ $req == "$_terhm_out" ]]; then   # skip this step
-    printf '\e[2mterhm: step %d skipped\e[0m\n' $((_terhm_plan_i + 1)) >&2
-    if _terhm_plan_next; then _terhm_set "$_terhm_fix"; _terhm_fix=""
-    else READLINE_LINE=""; READLINE_POINT=0; fi
-    return 0
-  fi
-  errf=$(mktemp "${TMPDIR:-/tmp}/terhm.XXXXXX")
-  printf '\e[2mterhm: planning…\e[0m' >&2
-  out=$(TERHM_SHELL=bash TERHM_KNOWN="$(_terhm_known)" TERHM_PROGRESS=1 TERHM_PROGRESS_MSG="planning…" \
-        command terhm plan --steps "$req" 2>"$errf")
-  rc=$?
-  msg=""; IFS= read -r -d '' msg <"$errf"; rm -f "$errf"; msg="${msg%$'\n'}"
-  printf '\r\e[K' >&2
-  if (( rc != 0 )) || [[ -z $out ]]; then
-    printf '%s\n' "${msg:-terhm: no response}" >&2; return 0
-  fi
-  [[ -n $msg ]] && printf '\e[2m%s\e[0m\n' "$msg" >&2
-  mapfile -t _terhm_plan <<< "$out"
-  _terhm_plan_req="$req"; _terhm_plan_i=0
+_terhm_plan_start() { # $1 = request, $2 = steps ("command<TAB>description" per line)
+  mapfile -t _terhm_plan <<< "$2"
+  _terhm_plan_req="$1"; _terhm_plan_i=0
   _terhm_plan_show
   _terhm_plan_load
   _terhm_set "$_terhm_out"
 }
-bind -x "\"$TERHM_PLAN_KEY\": _terhm_plan_key"

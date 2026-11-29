@@ -3,7 +3,7 @@
 # Usage: terhm ask "text" | terhm keys | terhm fix "command" | terhm explain "command" | terhm danger "command" | terhm context | terhm doctor | terhm status | terhm ssh host
 set -uo pipefail
 
-TERHM_VERSION="0.6.0"
+TERHM_VERSION="0.7.0"
 CONFIG_FILE="${TERHM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terhm/config}"
 # shellcheck disable=SC1090
 [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
@@ -36,6 +36,7 @@ CONFIG_FILE="${TERHM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/terhm/config}"
 : "${TERHM_EXPLAIN_TOKENS:=400}" # offline model: max tokens of an explanation
 : "${TERHM_PLAN_TOKENS:=700}"    # offline model: max tokens of a plan
 : "${TERHM_PLAN_MAX:=10}"        # max steps in a plan
+: "${TERHM_AUTO_PLAN:=1}"        # Ctrl+G: the model may answer a bigger task with a step-by-step plan
 
 DEFAULT_DANGEROUS='(^|[;&|[:space:]])(sudo|su|doas|dd|mkfs[.a-z0-9]*|shred|wipefs|fdisk|parted)([[:space:]]|$)|rm[[:space:]]+(-[a-zA-Z]*[rf][a-zA-Z]*|--recursive|--force)|(chmod|chown)[[:space:]]+-[a-zA-Z]*R|>[[:space:]]*/dev/(sd|nvme|vd)|(curl|wget)[^|]*\|[[:space:]]*(sudo[[:space:]]+)?(ba|z)?sh|:\(\)[[:space:]]*\{'
 # system configuration that is easy to break and hard to undo: overwriting a file in /etc
@@ -475,6 +476,8 @@ system_prompt() {
   h="${h//\{\{ARCH\}\}/$(uname -m)}"
   h="${h//\{\{SHELL\}\}/${TERHM_SHELL:-${SHELL##*/}}}"
   h="${h//\{\{PKG\}\}/${pkg:-unknown}}"
+  # Ctrl+G (TERHM_KIND=auto): the model may answer with a multi-step plan instead
+  if [ "${TERHM_KIND:-}" = auto ] && p=$(find_prompt multistep); then h+=$'\n'$(cat "$p"); fi
   printf '%s\n\n%s' "$h" "$(build_context)"
 }
 
@@ -635,16 +638,16 @@ generate() {
   # fell back to the offline model: say why once the answer is there
   case "$mode" in "offline: "?*) err "offline model used (${mode#offline: })" ;; esac
   case "${TERHM_KIND:-command}" in
-    explain|plan) clean_text "$resp" ;;
+    explain|plan|auto) clean_text "$resp" ;;
     *) clean_output "$resp" ;;
   esac
 }
 
 # Generate and check: if the command fails the checks, send the problems back to the
 # model, up to TERHM_RETRIES times. Prints the first valid command (or the last one).
-propose() { # messages, temperature, effort
+propose() { # messages, temperature, effort[, first answer already generated]
   local msgs="$1" temp="$2" effort="${3:-minimal}" out problems n=0
-  out=$(generate "$msgs" "$temp" "$effort") || return $?
+  if [ $# -ge 4 ]; then out="$4"; else out=$(generate "$msgs" "$temp" "$effort") || return $?; fi
   while [ -n "$out" ] && [ "${TERHM_CHECK:-1}" = "1" ] && [ "$n" -lt "$TERHM_RETRIES" ]; do
     problems=$(check_command "$out")
     [ -z "$problems" ] && break
@@ -706,7 +709,47 @@ cmd_ask() {
     fi
     propose "$msgs" "$temp" low; return
   fi
+  if [ "${TERHM_ALLOW_PLAN:-0}" = 1 ] && [ "$TERHM_AUTO_PLAN" = 1 ] && find_prompt multistep >/dev/null \
+     && { online_enabled || [ -n "${TERHM_SSH_PORT:-}" ]; }; then
+    ask_auto "$msgs" "$temp"; return
+  fi
   propose "$msgs" "$temp"
+}
+
+# Ctrl+G: one command, or a plan when the model decides the task needs several steps.
+# Prints the command (one line), or "#terhm-plan" and the steps ("command<TAB>description").
+ask_auto() { # messages, temperature
+  local msgs="$1" temp="$2" raw plan n first
+  raw=$(TERHM_KIND=auto generate "$msgs" "$temp" minimal) || return $?
+  plan=$(printf '%s\n' "$raw" | parse_plan)
+  n=0; [ -n "$plan" ] && n=$(printf '%s\n' "$plan" | wc -l)
+  if [ "$n" -ge 2 ]; then
+    plan=$(TERHM_KIND=auto plan_finish "$msgs" "$raw" "$plan") || return $?
+    printf '#terhm-plan\n%s\n' "$plan"; return 0
+  fi
+  if [ "$n" = 1 ]; then first="${plan%%$'\t'*}"; else first=$(clean_output "$raw"); fi
+  propose "$msgs" "$temp" minimal "$first"
+}
+
+# Checks a parsed plan and asks the model once more if it has problems.
+# $1 = messages, $2 = raw answer, $3 = parsed plan. Prints the final parsed plan.
+plan_finish() {
+  local msgs="$1" raw="$2" plan="$3" problems
+  if [ "${TERHM_CHECK:-1}" = 1 ] && [ "$TERHM_RETRIES" -gt 0 ]; then
+    if [ -z "$plan" ]; then
+      problems="the answer has no '\$ command' lines. "
+    else
+      problems=$(printf '%s\n' "$plan" | check_plan)
+    fi
+    if [ -n "$problems" ]; then
+      msgs=$(add_msg "$msgs" assistant "$raw")
+      msgs=$(add_msg "$msgs" user "That plan does not work here: ${problems}Reply with the whole plan again, fixed, in the same format.")
+      raw=$(generate "$msgs" "$TERHM_TEMPERATURE" low) || return $?
+      plan=$(printf '%s\n' "$raw" | parse_plan)
+    fi
+  fi
+  if [ -z "$plan" ]; then err "the model produced no plan"; return 1; fi
+  printf '%s\n' "$plan"
 }
 
 # Fix for a command that failed when it was run.
@@ -813,7 +856,7 @@ check_plan() { # stdin: parsed plan
 #   terhm plan --steps "request"          machine format for the shell plugins:
 #                                         "command<TAB>description" per line
 cmd_plan() {
-  local steps=0 req input="" msgs raw plan problems i cmd why
+  local steps=0 req input="" msgs raw plan i cmd why
   if [ "${1:-}" = --steps ]; then steps=1; shift; fi
   [ "${1:-}" = -- ] && shift
   req="$*"
@@ -824,20 +867,7 @@ cmd_plan() {
   export TERHM_KIND=plan TERHM_PROGRESS_MSG="${TERHM_PROGRESS_MSG:-planning…}"
   raw=$(generate "$msgs" "$TERHM_TEMPERATURE" low) || return $?
   plan=$(printf '%s\n' "$raw" | parse_plan)
-  if [ "${TERHM_CHECK:-1}" = 1 ] && [ "$TERHM_RETRIES" -gt 0 ]; then
-    if [ -z "$plan" ]; then
-      problems="the answer has no '\$ command' lines. "
-    else
-      problems=$(printf '%s\n' "$plan" | check_plan)
-    fi
-    if [ -n "$problems" ]; then
-      msgs=$(add_msg "$msgs" assistant "$raw")
-      msgs=$(add_msg "$msgs" user "That plan does not work here: ${problems}Reply with the whole plan again, fixed, in the same format.")
-      raw=$(generate "$msgs" "$TERHM_TEMPERATURE" low) || return $?
-      plan=$(printf '%s\n' "$raw" | parse_plan)
-    fi
-  fi
-  if [ -z "$plan" ]; then err "the model produced no plan"; return 1; fi
+  plan=$(plan_finish "$msgs" "$raw" "$plan") || return $?
   if [ "$steps" = 1 ]; then printf '%s\n' "$plan"; return 0; fi
   i=0
   while IFS=$'\t' read -r cmd why; do
@@ -845,7 +875,7 @@ cmd_plan() {
     printf '%2d. %s\n    $ %s%s\n' "$i" "${why:-step $i}" "$cmd" \
       "$(cmd_danger "$cmd" && printf '   ⚠ dangerous, check it')"
   done <<< "$plan"
-  printf '\nIn the shell: type the request, then Ctrl+Alt+G to go through it step by step.\n'
+  printf '\nIn the shell, Ctrl+G on a task like this goes through the steps one at a time.\n'
 }
 
 # Internal, used by the "terhm ssh" proxy: reads {messages, temperature, effort} on stdin
@@ -1118,7 +1148,7 @@ cmd_ssh() {
   mkdir -p "$tmp/bin" "$tmp/prompts" "$tmp/shell"
   cp "$SELF" "$tmp/bin/terhm"; chmod 755 "$tmp/bin/terhm"
   cp "$prompt" "$tmp/prompts/system.txt"
-  for p in explain plan; do
+  for p in explain plan multistep; do
     if p=$(find_prompt "$p"); then cp "$p" "$tmp/prompts/${p##*/}"; fi
   done
   cp "$shdir"/terhm.bash "$shdir"/terhm.zsh "$shdir"/terhm.fish "$tmp/shell/"
@@ -1163,6 +1193,9 @@ keys_text() { # $1 = shell
 Keys ($sh)
   Ctrl+G        on a request: it becomes the proposed command (never run: you press Enter)
   Ctrl+G        again on the proposed command: an alternative
+  Ctrl+G        on a bigger task: a step-by-step plan, one step at a time on the line
+                (Enter runs each step; next step on success, a fix on failure)
+  Ctrl+G        on an empty line while a plan is paused: show it and continue
 KEYS
   if [ "$sh" = bash ]; then
     cat <<KEYS
@@ -1175,11 +1208,8 @@ KEYS
   fi
   cat <<KEYS
   $ex         explain the command on the line (what it does, risks); the line stays
-  Ctrl+Alt+G    on a task: step-by-step plan, one step at a time on the line
-  Ctrl+Alt+G    on the current step: skip it; on an empty line: show the plan and continue
-  plan: TASK    then Ctrl+G: same as Ctrl+Alt+G
 A proposed command that fails gets a fix on the next line by itself (TERHM_AUTOFIX=0 turns it off).
-Change keys before the plugin is sourced: TERHM_KEY, TERHM_EXPLAIN_KEY, TERHM_PLAN_KEY.
+Change keys before the plugin is sourced: TERHM_KEY, TERHM_EXPLAIN_KEY.
 KEYS
 }
 

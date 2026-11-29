@@ -1,10 +1,9 @@
 # terhm - plugin fish. Default hotkeys: Ctrl+G (request -> command),
-# Alt+G (explain the command on the line; Alt+E already opens the editor in fish),
-# Ctrl+Alt+G (multi-step plan).
+# Alt+G (explain the command on the line; Alt+E already opens the editor in fish).
+# A bigger task gets a step-by-step plan.
 status is-interactive; or return 0
 set -q TERHM_KEY; or set -g TERHM_KEY \cg
 set -q TERHM_EXPLAIN_KEY; or set -g TERHM_EXPLAIN_KEY \eg
-set -q TERHM_PLAN_KEY; or set -g TERHM_PLAN_KEY \e\cg
 set -q TERHM_AUTOFIX; or set -g TERHM_AUTOFIX 1          # if the proposed command fails, propose a fix
 set -q TERHM_AUTOFIX_MAX; or set -g TERHM_AUTOFIX_MAX 3  # max automatic fixes in a row
 set -g _terhm_last_status 0
@@ -84,11 +83,6 @@ end
 
 function terhm_suggest
     set -l req (commandline)
-    # "plan: ..." + Ctrl+G = multi-step plan, like Ctrl+Alt+G
-    if string match -qr '^\s*plan:' -- "$req"
-        commandline -r -- (string replace -r '^\s*plan:\s*' '' -- "$req")
-        terhm_plan; return
-    end
     set -l alt 0
     set -l fix 0
     set -l last ""
@@ -98,7 +92,13 @@ function terhm_suggest
         set req $_terhm_orig                           # second Ctrl+G: alternative
         set alt 1
     else if test -z (string trim -- "$req")
-        if test $_terhm_last_status -ne 0
+        if test (count $_terhm_plan) -gt 0               # a plan is going: show it, continue it
+            echo >&2
+            _terhm_plan_show
+            _terhm_plan_load
+            _terhm_plan_put
+            commandline -f repaint; return
+        else if test $_terhm_last_status -ne 0
             # history and exit code only when fixing a failed command: otherwise the small
             # model tends to copy recent commands instead of reading the request
             set fix 1
@@ -120,10 +120,16 @@ function terhm_suggest
             terhm fix --status $st --request "$orig" -- "$last" 2>$errf)
     else
         set out (env TERHM_SHELL=fish TERHM_KNOWN=(_terhm_known) TERHM_ALT=$alt TERHM_PROGRESS=1 \
-            TERHM_PREV="$_terhm_out" terhm ask "$req" 2>$errf)
+            TERHM_PREV="$_terhm_out" TERHM_ALLOW_PLAN=1 terhm ask "$req" 2>$errf)
     end
     set -l rc $status
     printf '\r\e[K' >&2
+    if test $rc -eq 0; and test "$out[1]" = "#terhm-plan"       # the task needs several steps
+        test -s $errf; and printf '\e[2m%s\e[0m\n' (cat $errf) >&2
+        rm -f $errf
+        _terhm_plan_start "$req" $out[2..-1]
+        commandline -f repaint; return
+    end
     set out (string join ' ' -- $out)
     if test $rc -ne 0; or test -z "$out"
         cat $errf >&2; rm -f $errf
@@ -132,7 +138,10 @@ function terhm_suggest
     # e.g. Gemini not reachable, offline model used
     test -s $errf; and printf '\e[2m%s\e[0m\n' (cat $errf) >&2
     rm -f $errf
-    test $alt -eq 0; and test $fix -eq 0; and set -g _terhm_orig "$req"
+    if test $alt -eq 0; and test $fix -eq 0
+        set -g _terhm_orig "$req"
+        set -g _terhm_plan                                 # a new request ends a plan
+    end
     set -g _terhm_out "$out"
     set -g _terhm_tries 0
     commandline -r -- "$out"
@@ -170,11 +179,12 @@ end
 bind $TERHM_EXPLAIN_KEY terhm_explain
 bind -M insert $TERHM_EXPLAIN_KEY terhm_explain 2>/dev/null
 
-# --- multi-step plans (Ctrl+Alt+G) -------------------------------------------
-# Ctrl+Alt+G on a request: the model writes a plan, its steps are shown and the first
-# one is put on the line. Each step runs only when you press Enter; when it succeeds
-# the next one appears on the line, when it fails a fix appears (as for Ctrl+G).
-# Ctrl+Alt+G on the step = skip it; on an empty line = show the plan and continue it.
+# --- multi-step plans -------------------------------------------------------
+# When Ctrl+G gets a plan (the model decided the task needs several commands), its
+# steps are shown and the first one is put on the line. Each step runs only when you
+# press Enter; when it succeeds the next one appears on the line, when it fails a fix
+# appears. Running something else pauses the plan: Ctrl+G on an empty line continues
+# it; a new request ends it.
 # _terhm_plan holds "command<TAB>description" per step; _terhm_plan_i is 1-based.
 
 function _terhm_plan_show
@@ -218,7 +228,7 @@ end
 function _terhm_plan_pause
     test (count $_terhm_plan) -gt 0; and test $_terhm_plan_paused = 0; or return 0
     set -g _terhm_plan_paused 1
-    printf '\e[2mterhm: plan paused at step %d/%d (Ctrl+Alt+G on an empty line continues it)\e[0m\n' \
+    printf '\e[2mterhm: plan paused at step %d/%d (Ctrl+G on an empty line continues it)\e[0m\n' \
         $_terhm_plan_i (count $_terhm_plan) >&2
 end
 
@@ -230,48 +240,12 @@ function _terhm_plan_put
     end
 end
 
-function terhm_plan
-    set -l req (commandline)
-    echo >&2
-    if test -z (string trim -- "$req")
-        if test (count $_terhm_plan) -gt 0                 # show the plan and continue it
-            _terhm_plan_show
-            _terhm_plan_load
-            _terhm_plan_put
-        else
-            echo 'terhm: type a task (e.g. "set up nginx with a firewall rule"), then Ctrl+Alt+G for a step-by-step plan' >&2
-        end
-        commandline -f repaint; return
-    end
-    if test (count $_terhm_plan) -gt 0; and test "$req" = "$_terhm_out"   # skip this step
-        printf '\e[2mterhm: step %d skipped\e[0m\n' $_terhm_plan_i >&2
-        if _terhm_plan_next
-            _terhm_plan_put
-        else
-            commandline -r ""
-        end
-        commandline -f repaint; return
-    end
-    set -l errf (mktemp)
-    printf '\e[2mterhm: planning…\e[0m' >&2
-    set -l out (env TERHM_SHELL=fish TERHM_KNOWN=(_terhm_known) TERHM_PROGRESS=1 TERHM_PROGRESS_MSG="planning…" \
-        terhm plan --steps "$req" 2>$errf)
-    set -l rc $status
-    printf '\r\e[K' >&2
-    if test $rc -ne 0; or test (count $out) -eq 0
-        cat $errf >&2; rm -f $errf
-        commandline -f repaint; return
-    end
-    test -s $errf; and printf '\e[2m%s\e[0m\n' (cat $errf) >&2
-    rm -f $errf
-    set -g _terhm_plan $out
-    set -g _terhm_plan_req "$req"
+function _terhm_plan_start  # $argv[1] = request, the rest = steps
+    set -g _terhm_plan_req "$argv[1]"
+    set -g _terhm_plan $argv[2..-1]
     set -g _terhm_plan_i 1
+    echo >&2
     _terhm_plan_show
     _terhm_plan_load
     _terhm_plan_put
-    commandline -f repaint
 end
-
-bind $TERHM_PLAN_KEY terhm_plan
-bind -M insert $TERHM_PLAN_KEY terhm_plan 2>/dev/null

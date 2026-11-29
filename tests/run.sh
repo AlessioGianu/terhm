@@ -221,12 +221,32 @@ printf 'E: Unable to locate package foo\n' | "$TERHM" plan --steps "set up foo" 
 log '.messages[1].content' | grep -qF 'Unable to locate package foo'; check "plan: piped output sent" "0" "$?"
 check "plan online: low effort" "low" "$($G plan --steps "x" >/dev/null; log .reasoning_effort)"
 
+# Ctrl+G decides: one command, or a plan for a bigger task (online only)
+A="env TERHM_GEMINI_KEY=goodkey TERHM_ALLOW_PLAN=1 $TERHM"
+check "auto: bigger task -> plan" $'#terhm-plan\necho plan-start\tStart\nls /nonexistent-terhm\tA step that fails\necho plan-done\tFinish' \
+  "$($A ask "failplan" 2>/dev/null)"
+check "auto: multistep rules in the prompt, minimal effort" "0|minimal" \
+  "$(sys_prompt | grep -qF 'only when one command is not enough'; echo $?)|$(log .reasoning_effort)"
+check "auto: simple request -> one command" "find . -type f -size +100M -exec ls -lh {} +" "$($A ask "find files bigger than 100MB" 2>/dev/null)"
+check "auto: a one-step plan is just its command" "echo only-one" "$($A ask "oneplan" 2>/dev/null)"
+check "auto: plan with a missing program -> asked again" $'#terhm-plan\nmkdir -p plandir\tMake the directory\nls -d plandir\tCheck it' \
+  "$($A ask "badplan" 2>/dev/null)"
+check "auto: retry keeps the multistep rules" "0" "$(sys_prompt | grep -qF 'only when one command is not enough'; echo $?)"
+check "auto: command that fails the check -> single-command retry" "ls -la" "$($A ask "copy to clipboard" 2>/dev/null)"
+check "auto: no plan for the alternative" "0|1" \
+  "$(TERHM_ALT=1 TERHM_PREV=ls $A ask "failplan" >/dev/null 2>&1; echo $?)|$(sys_prompt | grep -qF 'only when one command is not enough'; echo $?)"
+check "auto: offline only -> one command, no multistep rules" "ls|1" \
+  "$(TERHM_ALLOW_PLAN=1 "$TERHM" ask "failplan" 2>/dev/null)|$(sys_prompt | grep -qF 'only when one command is not enough'; echo $?)"
+check "auto: TERHM_AUTO_PLAN=0 -> one command" "0" "$(TERHM_AUTO_PLAN=0 $A ask "failplan" 2>/dev/null | grep -c terhm-plan)"
+check "auto: without TERHM_ALLOW_PLAN (scripts) -> one command" "0" "$(TERHM_GEMINI_KEY=goodkey "$TERHM" ask "failplan" 2>/dev/null | grep -c terhm-plan)"
+
 # keyboard shortcuts
-check "keys: bash" "0|0|0" "$("$TERHM" keys bash | { o=$(cat); grep -qF 'Alt+E ' <<< "$o"; echo -n "$?|"; grep -qF 'terhm ›' <<< "$o"; echo -n "$?|"; grep -qF 'Ctrl+Alt+G' <<< "$o"; echo $?; })"
+check "keys: bash" "0|0|0" "$("$TERHM" keys bash | { o=$(cat); grep -qF 'Alt+E ' <<< "$o"; echo -n "$?|"; grep -qF 'terhm ›' <<< "$o"; echo -n "$?|"; grep -qF 'bigger task' <<< "$o"; echo $?; })"
 check "keys: fish explains with Alt+G, no terhm › prompt" "0|1" "$("$TERHM" keys fish | { o=$(cat); grep -qF 'Alt+G ' <<< "$o"; echo -n "$?|"; grep -qF 'terhm ›' <<< "$o"; echo $?; })"
 check "keys: shell from TERHM_SHELL" "Keys (zsh)" "$(TERHM_SHELL=zsh "$TERHM" keys | head -n1)"
 "$TERHM" keys tcsh >/dev/null 2>&1; check "keys: unknown shell -> exit 2" "2" "$?"
-"$TERHM" help | grep -qF 'Ctrl+Alt+G'; check "help lists the keys" "0" "$?"
+"$TERHM" help | grep -qF 'step-by-step plan'; check "help lists the keys" "0" "$?"
+"$TERHM" keys bash | grep -qF 'Ctrl+Alt'; check "keys: one key only, no Ctrl+Alt+G" "1" "$?"
 
 # server down
 TERHM_PORT=1 "$TERHM" ask "hello" >/dev/null 2>&1; check "server down -> exit 1" "1" "$?"
